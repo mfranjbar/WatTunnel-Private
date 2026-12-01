@@ -183,6 +183,12 @@ jobs:
           generated `SHA256SUMS` with that key and upload the signature with the exact unchanged assets.
           EOF
 
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+          cache: true
+
       - name: Verify source and build
         run: |
           test "$(grep -c 'github.com/mfranjbar/WatTunnel-Private' go.mod)" -eq 1
