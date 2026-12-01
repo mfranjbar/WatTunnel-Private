@@ -58,6 +58,12 @@ jobs:
           import re
 
           root = Path(".")
+          archive = root / "docs/archive/PLAN-carriers-3.3.8.md"
+          if archive.exists():
+              historical = archive.read_text()
+              historical = historical.replace("85.133.233.178", "[historical Iran test IP redacted]")
+              historical = historical.replace("88.218.196.198", "[historical Kharej test IP redacted]")
+              archive.write_text(historical)
           old_install = Path("/tmp/fork-preserve/install.sh").read_text()
           old_manager = Path("/tmp/fork-preserve/wattun-manager").read_text()
 
