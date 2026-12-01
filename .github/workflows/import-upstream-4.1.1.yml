@@ -41,13 +41,14 @@ jobs:
           mkdir -p docs/archive
           cp /tmp/fork-preserve/PLAN-carriers-3.3.8.md docs/archive/PLAN-carriers-3.3.8.md
 
-          rsync -a /tmp/wattunnel-upstream/ ./ \
+          rsync -a \
             --exclude='.git' \
             --exclude='.github/workflows/**' \
             --exclude='docs/IRAN-KHAREJ-DEPLOYMENT.md' \
             --exclude='docs/archive/**' \
             --exclude='docs/PLAN-carriers.md' \
-            --exclude='RELEASE.md'
+            --exclude='RELEASE.md' \
+            /tmp/wattunnel-upstream/ ./
 
           cp /tmp/fork-preserve/IRAN-KHAREJ-DEPLOYMENT.md docs/IRAN-KHAREJ-DEPLOYMENT.md
           cp /tmp/fork-preserve/RELEASE-fork.md RELEASE.md
