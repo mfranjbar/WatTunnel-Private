@@ -224,36 +224,14 @@ jobs:
 
       - name: Verify source and build
         run: |
-          test "$(grep -c 'github.com/mfranjbar/WatTunnel-Private' go.mod)" -eq 1
+          grep -q '^module github.com/mfranjbar/WatTunnel-Private$' go.mod
           ! grep -R --include='*.go' -E '^[[:space:]]*([[:alnum:]_.]+[[:space:]]+)?"github.com/JohnWatsoon/WatTunnel' .
-          grep -q '^module github.com/mfranjbar/WatTunnel-Private
           grep -q 'direct-win-ms' cmd/wattun/main.go
           grep -q 'func SetDirectWindow' wat/cc.go
           grep -q 'const Version = "4.1.2"' wat/version.go
           grep -q 'github.com/JohnWatsoon/WatTunnel/v2:' wat/session.go
           grep -q 'github.com/JohnWatsoon/WatTunnel/rawshape:v1:' wat/rawshape.go
           grep -q 'github.com/JohnWatsoon/WatTunnel/udpshape:v1:' wat/udpshape.go
-          bash -n install.sh wattun-manager
-          go test -timeout 25m ./...
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/wattun-linux-amd64 ./cmd/wattun
-          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/wattun-linux-arm64 ./cmd/wattun
-          git diff --check
-
-      - name: Commit imported and verified fork source
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          if git diff --cached --quiet; then
-            echo "No upstream changes to import."
-            exit 0
-          fi
-          git commit -m "chore: import WatTunnel 4.1.1 and port fork tuning"
-          git push origin HEAD:work/upgrade-upstream-4.1.1
- go.mod
-          grep -q 'direct-win-ms' cmd/wattun/main.go
-          grep -q 'func SetDirectWindow' wat/cc.go
-          grep -q 'const Version = "4.1.2"' wat/version.go
           bash -n install.sh wattun-manager
           go test -timeout 25m ./...
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/wattun-linux-amd64 ./cmd/wattun
