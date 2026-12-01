@@ -198,13 +198,13 @@ jobs:
               path.write_text(text)
 
           release_note = root / "docs/release-notes/v4.1.2.md"
-          release_note.write_text("""Fork release 4.1.2 is based on upstream WatTunnel 4.1.1 (commit 830d60c6af3b5952e3be42b80d3be9e15fce4f6f).
-
-- Retains the fork-specific `-direct-win-ms` CLI override (100–5000 ms; 0 keeps the built-in default).
-- Retains the fork module/repository identity and fork-specific RSA release public key.
-- Changes Go import paths only; upstream cryptographic domain strings and on-wire key derivation constants remain byte-identical for peer compatibility.
-- No Iran/Kharej VPS configuration or existing service is changed by this source import.
-""")
+          release_note.write_text(
+              "Fork release 4.1.2 is based on upstream WatTunnel 4.1.1 (commit 830d60c6af3b5952e3be42b80d3be9e15fce4f6f).\n\n"
+              "- Retains the fork-specific -direct-win-ms CLI override (100-5000 ms; 0 keeps the built-in default).\n"
+              "- Retains the fork module/repository identity and fork-specific RSA release public key.\n"
+              "- Changes Go import paths only; upstream cryptographic domain strings and on-wire key derivation constants remain byte-identical for peer compatibility.\n"
+              "- No Iran/Kharej VPS configuration or existing service is changed by this source import.\n"
+          )
           PY
 
           cat >> RELEASE.md <<'EOF'
