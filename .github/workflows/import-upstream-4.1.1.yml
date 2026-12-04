@@ -91,6 +91,21 @@ jobs:
               )
               path.write_text(text)
 
+          # Port the fork's release-signing identity into the engine too. Upstream pins three
+          # byte-identical copies (installer, manager, engine); keeping only the shell copies
+          # breaks the engine's Scepter self-update verifier and its drift test.
+          engine = root / "cmd/wattun/scepter_ops.go"
+          engine_text = engine.read_text()
+          engine_pattern = re.compile(r"const scepterSigPub = `.*?`", re.S)
+          if not engine_pattern.search(engine_text):
+              raise SystemExit("Could not locate scepterSigPub in the upstream engine")
+          engine_text = engine_pattern.sub(
+              lambda m: "const scepterSigPub = `" + install_key + "\\n`",
+              engine_text,
+              count=1,
+          )
+          engine.write_text(engine_text)
+
           # Rewrite Go import declarations only. Keep upstream cryptographic domain strings
           # byte-identical: they are wire constants used in key derivation and must not change.
           for path in root.rglob("*.go"):
