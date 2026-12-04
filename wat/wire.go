@@ -21,6 +21,28 @@ const (
 	frKex       = 0x0b // 32-byte ephemeral X25519 public key: the forward-secrecy key exchange (2.10.0, both ends; see session.go onKex). Older peers stop parsing at it, so it is the effective end of the frame stream; 3.0 padding and 3.3.0 shape-data/noise may append frPad/frPad2 after it, which those peers ignore.
 	frPad       = 0x0c // len (one byte, < 128), then len zero bytes: random padding (3.0.0, hdrmask.go); always the LAST frame of a packet, so an older peer stops at it
 	frPad2      = 0x0d // len (uvarint), then len bytes of filler: data-shaping padding and idle noise (3.3.0, shape.go); always the LAST frame of a packet, so an older peer stops at the type byte. The long form exists because frPad's one-byte length cannot fill a 640/1400 B packet in one frame.
+	// frEndpoint (3.3.9, Bifrost): leg_idx (uvarint), port (2B BE) — a bond ":down" leg's receive endpoint,
+	// announced by the client (uplink only). Always the LAST frame of an uplink packet, so an older peer stops
+	// at the unknown type byte and loses nothing before it; BOTH ends need 3.3.9 for ":up"/":down" to be
+	// honored, and a mixed pair degrades gracefully (the old server ignores the frame and never sends down the
+	// ":down" leg, while ":up" and bidirectional legs still carry uplink). Security invariant: the IP is NEVER
+	// on the wire — the server binds the announced port to the packet's authenticated source address (see
+	// PathEndpointSignaler), so a hostile peer cannot aim the downlink anywhere but its own proven source.
+	frEndpoint = 0x0e
+	// frRepair (3.4.3, coded downlink): sliding-window repair symbol, alone in its packet (repair.go). The
+	// frame after the header is nothing but parity bytes, so a peer that knows the type reads it to the end
+	// and an older peer stops at the type byte and loses nothing else — it is never sent to one (the sender
+	// waits for frRepairCap). frRepairCap announces the capability (1-byte version); only frPad may follow it, and it never shares a
+	// packet with frEndpoint (a 3.3.9-3.4.2 peer stops at the cap and would miss the endpoint), so both are safe.
+	frRepair    = 0x0f
+	frRepairCap = 0x10
+	// frRepairAsk (3.4.3, coded repair v2): the receiver's list of missing packet numbers — n(uvarint) then n
+	// absolute pns (uvarints), oldest first, n ≤ 8 (no base offset: 8 uvarints are smaller than the base+len
+	// dance frRepair needs). It is ALWAYS the LAST frame of its packet (an old peer stops at the type byte)
+	// and NEVER shares a packet with frEndpoint — the same rule the review commit 999ef51 imposed on
+	// frRepairCap, for the same reason: a 3.3.9-3.4.2 peer stops at the ask and would miss the endpoint.
+	// Only sent when the peer's frRepairCap has been seen, so a mixed pair never exchanges one.
+	frRepairAsk = 0x11
 )
 
 var errBadFrame = errors.New("wat: malformed frame")

@@ -16,6 +16,10 @@ import (
 
 const bondRecvQueue = 4096
 
+// knockWait is how long a Bifrost NAT knock waits when it cannot fire yet: the first knock of a session
+// (giving the session time to attach its prober) and each retry while the prober is still absent.
+const knockWait = 250 * time.Millisecond
+
 // BondOptions configures NewBondIO. Names and Lanes are per child (Lanes: ICMP identifiers to stripe over, 1 for
 // everything else).
 type BondOptions struct {
@@ -44,6 +48,13 @@ type BondIO struct {
 	once   sync.Once
 	prober atomic.Value // func(int)
 	prev   []byte
+
+	// Bifrost NAT knock (found live 2026-11-19): the ":down" legs this client must knock for, when the next
+	// knock is due on each (tickLoop-owned) and how many knocks went out. Knocked unconditionally at the
+	// cadence — see the tickLoop comment for why arrivals do not pause it.
+	knockLegs []int
+	knockAt   []time.Time
+	knocks    []atomic.Uint64
 }
 
 func NewBondIO(kids []PacketIO, opt BondOptions) (*BondIO, error) {
@@ -70,8 +81,19 @@ func NewBondIO(kids []PacketIO, opt BondOptions) (*BondIO, error) {
 	if opt.Mode != "" {
 		tm.Mode = opt.Mode
 	}
-	b.ps = newPathSet(names, true, tm)
+	b.ps = newPathSet(names, true, tm, false)
 	b.ps.setProfiles(b.profs)
+	b.knockAt = make([]time.Time, len(kids))
+	b.knocks = make([]atomic.Uint64, len(kids))
+	for i := range kids {
+		if b.ps.p[i].dir == DirDown { // Bifrost NAT knock: only a ":down" leg never sends otherwise
+			b.knockLegs = append(b.knockLegs, i)
+			// first knock at a fraction of the cadence, not after a full gap: a fresh session behind NAT gets
+			// nothing on the leg until a mapping exists (found while re-verifying the 2026-11-20 knock: a
+			// 25-35 s startup dead window); the knockWait floor gives the session a moment to attach its prober
+			b.knockAt[i] = time.Now().Add(knockFirst(knockGap(b.ps.cfg.DownKnock)))
+		}
+	}
 	for i := range kids {
 		go b.recvKid(i)
 	}
@@ -113,10 +135,32 @@ func (b *BondIO) tickLoop() {
 		case <-tk.C:
 		}
 		list := b.ps.tick()
-		if f, _ := b.prober.Load().(func(int)); f != nil {
+		f, _ := b.prober.Load().(func(int))
+		if f != nil {
 			for _, i := range list {
 				f(i)
 			}
+		}
+		// Bifrost NAT knock (found live 2026-11-19, Kharej box): fire at most one knock per leg per jittered
+		// cadence tick. The knock reuses the probe path — one tiny ack-eliciting PING on the leg — so it is a
+		// normal authenticated packet, not a new wire surface, and its arrival on the server populates the leg's
+		// destination through the same authenticated-source mechanism as any packet (SetPeer). Knocked
+		// unconditionally at the cadence: a NAT UDP mapping is refreshed by OUTBOUND traffic only (the
+		// statefulNAT rig documents the same model), so arriving downlink proves nothing about how much idle
+		// time the mapping has seen — suppressing knocks while downlink flowed let the mapping lapse mid-flow
+		// (2026-11-20 review defect 1: recurring downlink blackout cycles).
+		now := time.Now()
+		for _, i := range b.knockLegs {
+			if now.Before(b.knockAt[i]) {
+				continue
+			}
+			if f == nil {
+				b.knockAt[i] = now.Add(knockWait) // no prober yet (session still starting): retry shortly,
+				continue                          // don't burn a whole cadence gap on it
+			}
+			b.knockAt[i] = now.Add(knockGap(b.ps.cfg.DownKnock))
+			b.knocks[i].Add(1)
+			f(i)
 		}
 	}
 }
@@ -124,6 +168,12 @@ func (b *BondIO) tickLoop() {
 func (b *BondIO) Send(p []byte, path int) error {
 	if path < 0 || path >= len(b.kids) {
 		path = 0
+	}
+	// Bifrost NAT knock: the only packets a client ever sends on a ":down" leg are knocks (probe PINGs the
+	// tickLoop queues to refresh the NAT mapping) — the chooser never targets the leg. They bypass the scheduler
+	// bookkeeping on purpose: a knock is control-plane, not assigned data, so Sent/replication must not count it.
+	if b.ps.p[path].dir == DirDown {
+		return b.kids[path].Send(p, 0)
 	}
 	b.ps.onSend(path, len(p))
 	lane := 0
@@ -133,7 +183,9 @@ func (b *BondIO) Send(p []byte, path int) error {
 	err := b.kids[path].Send(p, lane)
 	if b.ps.Mode() == "replicate" {
 		for i, kid := range b.kids {
-			if i != path && b.ps.isLiveOrSuspect(i) {
+			// Bifrost (3.3.9): replication copies to every live leg, but a direction-locked leg must still never
+			// carry what this end may not send on it (a ":down" leg is receive-only for the client).
+			if i != path && b.ps.isLiveOrSuspect(i) && b.ps.canSend(i) {
 				b.ps.onSend(i, len(p))
 				l := 0
 				if n := b.lanes[i]; n > 1 {
@@ -201,7 +253,75 @@ func (b *BondIO) ToggleMute(path int) bool                 { return b.ps.ToggleM
 func (b *BondIO) OnAck(path int, rtt time.Duration, _ int) { b.ps.onAck(path, rtt) }
 func (b *BondIO) OnLoss(path int)                          { b.ps.onLoss(path) }
 func (b *BondIO) SetProber(f func(int))                    { b.prober.Store(f) }
-func (b *BondIO) PathStats() []CarrierStat                 { return b.ps.stats() }
+func (b *BondIO) PathStats() []CarrierStat {
+	out := b.ps.stats()
+	for _, i := range b.knockLegs { // Bifrost NAT knock: per-leg knock count for /stats (0 elsewhere)
+		out[i].Knocks = b.knocks[i].Load()
+	}
+	return out
+}
+func (b *BondIO) PacerMode() (bool, bool, bool, bool) { return b.ps.pacerMode() }
+
+// PathDirs reports each leg's direction lock (Bifrost, 3.3.9). The lock is parsed from the leg-name suffix once
+// at NewBondIO and never changes, so the unsynchronized read is safe.
+func (b *BondIO) PathDirs() []uint8 {
+	out := make([]uint8, len(b.kids))
+	for i := range out {
+		out[i] = b.ps.p[i].dir
+	}
+	return out
+}
+
+// PathLocalPort reports the bound local port of leg i's kid socket (Bifrost frEndpoint announce, 3.3.9): a
+// ":down" leg's kid is a quiet bound socket, and this is the port the server must send downlink to. 0 when the
+// kid does not expose one (it is not a bound socket).
+func (b *BondIO) PathLocalPort(leg int) int {
+	if leg < 0 || leg >= len(b.kids) {
+		return 0
+	}
+	if p, ok := b.kids[leg].(PathLocalPorter); ok {
+		return p.PathLocalPort()
+	}
+	return 0
+}
+
+// OnLossSized is OnLoss with the packet's wire size, for the Hornet-MTU detector (-mtu-adapt, 3.3.9): the
+// session calls the sized variant when the io implements PathLossSizer.
+func (b *BondIO) OnLossSized(path, size int) { b.ps.onLossSized(path, size) }
+
+// PathClamp reports the Hornet-MTU sender-side datagram clamp of path (3.3.9): hornetClampPayload while the
+// detector's clamp holds, else 0. Session.build takes min(limit, clamp) when sizing packets.
+func (b *BondIO) PathClamp(path int) int { return b.ps.clampOf(path) }
+
+// Backlogged updates the per-path full mask and holds the session when no live path has room (3.3.8).
+func (b *BondIO) Backlogged() bool {
+	var mask uint64
+	has := false
+	for i, k := range b.kids {
+		if i >= 64 {
+			break
+		}
+		if bl, ok := k.(Backlogger); ok {
+			has = true
+			if bl.Backlogged() {
+				mask |= uint64(1) << uint(i)
+			}
+		}
+	}
+	return b.ps.allBulkBlocked(mask, has)
+}
+
+func (b *BondIO) ConnDeaths() uint64 {
+	var sum uint64
+	for _, k := range b.kids {
+		if dr, ok := k.(DeathReporter); ok {
+			sum += dr.ConnDeaths()
+		} else if _, ok := k.(*ReverseListenIO); ok {
+			sum += poolConnDeaths.Load()
+		}
+	}
+	return sum
+}
 
 // ---- server side
 
@@ -336,12 +456,13 @@ type multiSubIO struct {
 type peerSlot struct {
 	dst   *TaggedAddr // last authenticated source on this carrier
 	lanes []int       // lanes (ICMP identifiers) the client used on it
+	heard bool        // dst came from real traffic on this leg, not from an frEndpoint announce
 	rr    int
 }
 
 func newMultiSubIO(base *subIO, mr *MultiRaw, tm PathTimings, admittingIdx int) *multiSubIO {
 	m := &multiSubIO{subIO: base, mr: mr, slots: make([]peerSlot, len(mr.raws)), admittedCarrier: admittingIdx}
-	m.ps = newPathSet(mr.names, false, tm)
+	m.ps = newPathSet(mr.names, false, tm, true)
 	profs := make([]Profile, len(mr.raws))
 	for i, r := range mr.raws {
 		profs[i] = profileOf(r)
@@ -404,6 +525,7 @@ func (m *multiSubIO) SetPeer(a net.Addr) {
 	}
 	m.mu.Lock()
 	s.dst = t
+	s.heard = true // traffic-observed source: ground truth for downlink (see SetPathEndpoint)
 	if !containsLane(s.lanes, t.Lane) && len(s.lanes) < 8 {
 		s.lanes = append(s.lanes, t.Lane)
 	}
@@ -420,9 +542,57 @@ func containsLane(lanes []int, lane int) bool {
 	return false
 }
 
+// SetPathEndpoint records where the client receives downlink on its ":down" leg (Bifrost frEndpoint 0x0e,
+// 3.3.9; both ends need it for the suffixes to be honored). Security invariant: the IP comes ONLY from src, the
+// packet's authenticated source address — the frame carries the announced port alone, so a hostile peer cannot
+// aim the downlink anywhere but its own proven source (a peer that can seal frEndpoint already holds the session
+// key, and its packets' source address is all the server will ever trust). The client never sends on a ":down"
+// leg, so no ordinary packet populates this slot; until the announce arrives the leg stays absent (dst nil) and
+// the server never sends down it. Replaces the slot wholesale: a ":down" leg is udp, so no ICMP lanes are kept.
+func (m *multiSubIO) SetPathEndpoint(legIdx, port int, src net.Addr) {
+	if legIdx < 0 || legIdx >= len(m.slots) || port <= 0 || port > 65535 {
+		return
+	}
+	if m.ps.p[legIdx].dir != DirDown {
+		return // the announce is a receive-only-leg concept (2026-11-20 review nit 8): on any other leg the
+	} // slot is owned by the leg's own traffic, never by a frame
+	t, ok := src.(*TaggedAddr)
+	if !ok || t.Idx < 0 || t.Idx >= len(m.slots) {
+		return
+	}
+	var ip net.IP
+	switch v := t.Addr.(type) {
+	case *net.UDPAddr:
+		ip = v.IP
+	case *net.IPAddr:
+		ip = v.IP
+	default:
+		return // no IP in the authenticated source (custom/test raw): nothing trustworthy to bind the endpoint to
+	}
+	if ip == nil {
+		return
+	}
+	m.mu.Lock()
+	if s := &m.slots[legIdx]; s.heard {
+		// A packet has already arrived on this leg (a NAT knock or client data): its observed source is where
+		// downlink demonstrably reaches. Behind a port-translating NAT the announced port is the client's
+		// private one while the observed source carries the NAT's translation — an announce here would clobber
+		// the working endpoint every endpointEvery and flap the downlink. Announces bootstrap only; a client
+		// that rebinds its listen port is relearned from the new socket's next knock.
+		m.mu.Unlock()
+		return
+	}
+	m.slots[legIdx] = peerSlot{dst: &TaggedAddr{Idx: legIdx, Addr: &net.UDPAddr{IP: ip, Port: port}}}
+	m.mu.Unlock()
+	m.ps.markPresent(legIdx)
+}
+
 func (m *multiSubIO) Send(p []byte, path int) error {
 	m.mu.Lock()
-	if path < 0 || path >= len(m.slots) || m.slots[path].dst == nil {
+	// Bifrost (3.3.9): a ":down" leg is sendable only once its frEndpoint announce populated the slot (until then
+	// dst is nil, the same gate as any never-heard-from carrier), and an ":up" leg is receive-only for the server
+	// — the chooser already skips both, this is the belt-and-braces gate for direct sends.
+	if path < 0 || path >= len(m.slots) || m.slots[path].dst == nil || !m.ps.canSend(path) {
 		m.mu.Unlock()
 		return errors.New("wat: no peer yet")
 	}
@@ -441,7 +611,7 @@ func (m *multiSubIO) Send(p []byte, path int) error {
 	var dups []dupItem
 	if m.ps.Mode() == "replicate" {
 		for i := range m.slots {
-			if i != path && m.slots[i].dst != nil && m.ps.isLiveOrSuspect(i) {
+			if i != path && m.slots[i].dst != nil && m.ps.isLiveOrSuspect(i) && m.ps.canSend(i) {
 				ds := &m.slots[i]
 				dl := 0
 				if len(ds.lanes) > 0 {
@@ -471,6 +641,53 @@ func (m *multiSubIO) OnAck(path int, rtt time.Duration, _ int) { m.ps.onAck(path
 func (m *multiSubIO) OnLoss(path int)                          { m.ps.onLoss(path) }
 func (m *multiSubIO) SetProber(f func(int))                    { m.prober.Store(f) }
 func (m *multiSubIO) PathStats() []CarrierStat                 { return m.ps.stats() }
+func (m *multiSubIO) PacerMode() (bool, bool, bool, bool)      { return m.ps.pacerMode() }
+
+// OnLossSized / PathClamp: the server end of the Hornet-MTU sender-side clamp (-mtu-adapt, 3.3.9) — each end
+// watches its OWN send-path losses and clamps the payload it puts on that path, so both BondIO (client) and
+// multiSubIO (server) implement the sized feedback and the clamp query.
+func (m *multiSubIO) OnLossSized(path, size int) { m.ps.onLossSized(path, size) }
+func (m *multiSubIO) PathClamp(path int) int     { return m.ps.clampOf(path) }
+
+// Backlogged overrides subIO.Backlogged (srv.raw is MultiRaw, not RawBacklogger) so per-carrier pool backpressure
+// works on bonded servers and un-narrowed Auto Kharej listeners (3.3.8).
+func (m *multiSubIO) Backlogged() bool {
+	var addrs [64]net.Addr
+	n := min(len(m.slots), len(addrs))
+	m.mu.Lock()
+	for i := 0; i < n; i++ {
+		if m.slots[i].dst != nil {
+			addrs[i] = m.slots[i].dst.Addr
+		}
+	}
+	m.mu.Unlock()
+	var mask uint64
+	has := false
+	for i := 0; i < n; i++ {
+		if addrs[i] == nil {
+			continue
+		}
+		if rb, ok := m.mr.raws[i].(RawBacklogger); ok {
+			has = true
+			if rb.BackloggedTo(addrs[i]) {
+				mask |= uint64(1) << uint(i)
+			}
+		}
+	}
+	return m.ps.allBulkBlocked(mask, has)
+}
+
+func (m *multiSubIO) ConnDeaths() uint64 {
+	var sum uint64
+	for _, r := range m.mr.raws {
+		if dr, ok := r.(DeathReporter); ok {
+			sum += dr.ConnDeaths()
+		} else if _, ok := r.(*TCPPoolServer); ok {
+			sum += poolConnDeaths.Load()
+		}
+	}
+	return sum
+}
 
 // Profile reports the active carrier's native profile if the client connects on one carrier
 // (e.g. TCP pool), or the conservative merged profile if multiple carriers are active.

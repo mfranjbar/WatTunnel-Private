@@ -31,8 +31,11 @@ type cc struct {
 	rttSum   time.Duration
 	rttN     int
 	limited  bool
-	maxPlain int // plaintext bytes per datagram (cwnd floor is 40 of them)
-	backoff  int // consecutive inflated intervals (for stats)
+	maxPlain int           // plaintext bytes per datagram (cwnd floor is 40 of them)
+	burstCap float64       // Config.BurstCap: token-bucket ceiling in bytes (0 = the dynamic ceiling below)
+	backoff  int           // consecutive inflated intervals (for stats)
+	rateTune bool          // Config.RateTune: gentler cut, only while the queue is still growing (3.4.3)
+	lastAvg  time.Duration // RateTune: the previous judged tick's avg RTT, the hysteresis baseline
 
 	// reliable: the carrier is TCP based (Profile.Reliable). It never loses a datagram by itself, but a lost TCP
 	// segment stalls one connection for 1-2 RTT (head-of-line), so a few samples per interval are late while the
@@ -40,9 +43,12 @@ type cc struct {
 	// time a TCP retransmit takes, keeps the pacer and the repair logic from reacting to that (measured 2026-10-09
 	// on the bench link: 56 % of all packets were spurious retransmits).
 	reliable bool
+	anyRel   bool // bond: at least one live path is TCP-based, so judge delay by tickMin even alongside udp (3.3.8)
+	spread   bool // Profile.Spread: path spread is not our queue, judge delay by tickMin (udp-hop, 3.3.9)
 	tickMin  time.Duration
 
-	pathRTT time.Duration // bond: the slowest recently used path's RTT, so the window covers every path
+	pathRTT    time.Duration // bond: the slowest recently used path's smoothed RTT
+	pathMinRTT time.Duration // bond: the slowest recently used path's base minRTT, so cwnd covers all paths without queue bloat
 
 	// Loss-aware soft ceiling (v1.8.0). Loss alone is not congestion here (~0.2 % random), but a loss rate far above
 	// the learned baseline means the path is dropping our packets at a bottleneck (measured 2026-10-10: past ~50k
@@ -117,21 +123,21 @@ const (
 // measured as 383-414 ms round trips under a 669-730 Mbit/s upload on an 81 ms route.
 var relDirectWin = directWin()
 
-// SetDirectWindow overrides the in-flight delivery window for direct reliable carriers.
-// Values <= 0 restore the platform default. Call before creating sessions.
+func directWin() time.Duration {
+	if n, err := strconv.Atoi(os.Getenv("WAT_DIRECT_WIN_MS")); err == nil && n > 0 {
+		return time.Duration(n) * time.Millisecond
+	}
+	return time.Second
+}
+
+// SetDirectWindow overrides the direct reliable-carrier delivery window.
+// Values <= 0 restore the built-in default. Call before creating sessions.
 func SetDirectWindow(d time.Duration) {
 	if d > 0 {
 		relDirectWin = d
 	} else {
 		relDirectWin = time.Second
 	}
-}
-
-func directWin() time.Duration {
-	if n, err := strconv.Atoi(os.Getenv("WAT_DIRECT_WIN_MS")); err == nil && n > 0 {
-		return time.Duration(n) * time.Millisecond
-	}
-	return time.Second
 }
 
 // WAT_DIRECT_LOSS_MS sets a loss timer floor for direct carriers (the PTO floor 500 ms above it), for field A/Bs. Off
@@ -169,9 +175,23 @@ const (
 	probeRTTMax   = 4 * time.Second        // give up a drain that never reaches the floor (e.g. a wedged connection)
 )
 
-// onDelivered adds newly acked bytes to the reliable delivery-rate estimate.
+func (c *cc) resetBW() {
+	c.bwAt = time.Time{}
+	c.delLast = c.delivered
+	c.bwPos, c.bwLen = 0, 0
+	c.bwBusy = false
+	c.maxBW = 0
+	c.bwSeen = false
+	c.grown = false
+	c.growBW = 0
+	c.growAt = time.Time{}
+	c.spuriousN = 0
+}
+
+// onDelivered adds newly acked bytes to the delivery-rate counter (always counted so a mixed bond that promotes to
+// reliable pacing mid-session already has an accurate byte baseline, 3.3.8).
 func (c *cc) onDelivered(n int) {
-	if c.reliable && n > 0 {
+	if n > 0 {
 		c.delivered += uint64(n)
 	}
 }
@@ -282,6 +302,7 @@ func (c *cc) lossStep() bool {
 	if c.reliable {
 		return c.reliableLoss(sent, lost)
 	}
+	c.spuriousN = 0
 	if sent < lossMinSent || !lossAwareOn.Load() {
 		return false
 	}
@@ -435,6 +456,16 @@ func (c *cc) refill(dt time.Duration) {
 		// token burst headroom (50 ms or 512 KB) so the userspace pacer does not starve socket buffers.
 		burst = max(c.rate*0.05, 512<<10)
 	}
+	if c.burstCap > 0 {
+		// BurstCap (3.4.3, opt-in): the ceiling is what a late pump tick releases in one wakeup. With the
+		// dynamic ceiling a late tick dumped ~94 KB onto the link at once — a 60 ms link-queue p99 that an
+		// interactive echo queues behind during bulk (phase-1 diag, 2026-11-21). Cap the bucket at
+		// max(BurstCap, one packet) so a catch-up spreads over wakeups; steady bulk is untouched because
+		// the pacer's tokens sit below one packet in 100 % of busy ticks (diagsched evidence, same date).
+		if b := max(c.burstCap, float64(c.maxPlain)); b < burst {
+			burst = b
+		}
+	}
 	if c.tokens > burst {
 		c.tokens = burst
 	}
@@ -502,8 +533,25 @@ func (c *cc) tick(now time.Time) {
 	}
 	if c.rttN > 0 && c.minRTT > 0 {
 		avg := c.rttSum / time.Duration(c.rttN)
-		if c.reliable {
+		if c.reliable || c.anyRel || c.spread {
 			avg = c.tickMin
+		}
+		// RateTune (3.4.3, opt-in) hysteresis: cut only while the queue is still GROWING, and HOLD the rate
+		// while a standing queue sits at a stable size (no cut, no growth into it). The growth x1.10 / cut
+		// x0.93 pair oscillates and never settles at link rate (measured 2026-11-21, diagcc: 19-44 cuts per
+		// 16-32 MB transfer, average rate 5.3-7.3 of a ~9.4-9.7 MB/s ceiling): every tick above the slack cuts
+		// 7 %, so the rate saws between a drained queue and a refilled one. With RateTune the cut is gentler
+		// (x0.97) and fires only when this tick's avg grew over the previous tick's; growth happens only below
+		// the slack, so the queue cannot run away (a first hysteresis-only draft that kept growing into a
+		// stable queue pinned the sim link queue at its 100 ms cap: srtt 101 ms, 13.5k queue-overflow drops in
+		// 32 MB, rate 14.2 MB/s into a ~9.7 link). The trade is a standing queue near the slack (elevated srtt)
+		// for a rate that settles near link rate. Loss never cuts here either way; the loss rules above are
+		// untouched.
+		prevAvg := c.lastAvg
+		c.lastAvg = avg
+		cutMul := 0.93
+		if c.rateTune {
+			cutMul = 0.97
 		}
 		slack := c.slack
 		if s := c.minRTT / 8; s > slack {
@@ -526,12 +574,17 @@ func (c *cc) tick(now time.Time) {
 			c.diag.DeepTrips++
 		}
 		if avg > c.minRTT+slack && (!c.reliable || c.limited) {
-			c.diag.DelayCuts++
-			c.rate *= 0.93
-			if f := c.floor(); c.rate < f {
-				c.rate = min(f, c.rate/0.93) // clamp to the floor, but never raise a rate already below it
+			if c.rateTune && avg <= prevAvg {
+				// standing queue at a stable size: hold the rate — no cut, and the growth branch below is
+				// skipped too, so the queue cannot be pumped deeper (see the RateTune comment above)
+			} else {
+				c.diag.DelayCuts++
+				c.rate *= cutMul
+				if f := c.floor(); c.rate < f {
+					c.rate = min(f, c.rate/cutMul) // clamp to the floor, but never raise a rate already below it
+				}
+				c.backoff++
 			}
-			c.backoff++
 		} else {
 			c.backoff = 0
 			if c.limited && !cut {
@@ -637,8 +690,14 @@ func (c *cc) probeRTT(now time.Time) {
 		//     connections keep the per-connection queue shallow and minRTT fresh), so it skips the drain and its
 		//     throughput dip; a single queued connection sits far above and drains every cycle.
 		// Requiring inflight above the floor also means the minRTT raise in sample() fires only after a genuine drain.
-		// A direct carrier's window does not hang on minRTT (cwnd), so it has nothing to re-measure.
-		if !c.direct && c.inflight > 2*c.drainFloor() && c.srtt > c.minRTT+c.minRTT/2 {
+		// A direct carrier's window does not hang on minRTT (cwnd), so it has nothing to re-measure; a multi-RTT bond
+		// whose slower leg explains the srtt spread has no standing queue to drain either (3.3.8).
+		pr := c.pathMinRTT
+		if pr == 0 {
+			pr = c.pathRTT
+		}
+		multiExplained := pr > c.minRTT+c.minRTT/2 && c.srtt <= pr+pr/2
+		if !c.direct && c.inflight > 2*c.drainFloor() && c.srtt > c.minRTT+c.minRTT/2 && !multiExplained {
 			c.draining, c.probeStart, c.probeLowAt = true, now, time.Time{}
 		}
 	}
@@ -650,8 +709,13 @@ func (c *cc) drainFloor() int { return 4 * c.maxPlain }
 func (c *cc) cwnd() int {
 	if c.reliable && relV2 && c.maxBW > 0 && c.minRTT > 0 {
 		// bandwidth-delay product bound: keep a few BDP in flight to fill the pipe and survive one RTT of jitter,
-		// but no more, so our own queue (and the measured RTT) stays bounded.
-		bdp := c.maxBW * c.minRTT.Seconds()
+		// but no more, so our own queue (and the measured RTT) stays bounded. On a bond (pathMinRTT > minRTT), cover the
+		// slowest active path's base RTT so the faster path's normalized minRTT does not window-starve it (3.3.8).
+		pr := c.pathMinRTT
+		if pr == 0 {
+			pr = c.pathRTT
+		}
+		bdp := c.maxBW * max(c.minRTT, pr).Seconds()
 		if c.draining { // PROBE_RTT: hold inflight to a few packets so the queue drains and the base RTT can be read
 			return c.drainFloor()
 		}

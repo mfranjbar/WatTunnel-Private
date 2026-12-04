@@ -452,6 +452,8 @@ func (srv *Server) CarrierStats() []CarrierStat {
 			o := &out[i]
 			o.Name, o.Sent, o.Acked, o.Lost = c.Name, o.Sent+c.Sent, o.Acked+c.Acked, o.Lost+c.Lost
 			o.Alive = o.Alive || c.Alive
+			o.Muted = o.Muted || c.Muted // found on the 2026-11-19 Kharej smoke: the per-session merge dropped the
+			// mute flag, so /stats on a multi-session server never showed muted (the manager reads this field)
 			if c.Present {
 				n[i]++
 				o.Share += c.Share
@@ -540,9 +542,13 @@ func (srv *Server) run() {
 				continue
 			}
 		}
+		// 2026-11-20 review nit 7: the pooled buffer is taken only once the slot is won — allocating before
+		// the select lost one buffer to GC for every packet dropped under inbox overload
+		buf := srv.getBuf(p)
 		select {
-		case ss.io.inbox <- rxPkt{srv.getBuf(p), lane, src}:
+		case ss.io.inbox <- rxPkt{buf, lane, src}:
 		default: // overloaded: a dropped datagram is just loss
+			srv.putBuf(buf)
 		}
 	}
 }
@@ -596,7 +602,7 @@ func (srv *Server) admit(hdr [hdrLen]byte, p []byte, src net.Addr) *srvSess {
 		pio = m
 	}
 	// Direct TCP auto-promotion: if admitted on TCP/TLS pool and reliable, activate directMTU (16384)
-	if prof := profileOf(pio); prof.Reliable && prof.MaxMTU >= directMTU {
+	if prof := profileOf(pio); prof.Reliable && !prof.NoDirect && prof.MaxMTU >= directMTU {
 		cfg.Direct = true
 	}
 	s, err := NewSession(cfg, pio)

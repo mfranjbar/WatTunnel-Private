@@ -33,3 +33,9 @@ The verification command must print `Verified OK`. Upload every generated payloa
 - The current CI artifact is not yet a signed release and must not be used as an online release.
 - The installer verifies the signed manifest and checks the engine and manager hashes before installing release assets.
 - The CI package job builds Linux amd64, Linux arm64, and Windows amd64 engine payloads (plus matching wprobe payloads). No VPS has been modified by this workflow.
+
+## Fork signing identity
+
+This fork keeps its own RSA public key embedded in `install.sh` and `wattun-manager`.
+The matching private signing key remains offline and must never be committed. Sign the fork's
+generated `SHA256SUMS` with that key and upload the signature with the exact unchanged assets.

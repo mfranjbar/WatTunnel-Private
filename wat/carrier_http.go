@@ -31,31 +31,36 @@ import (
 
 // HTTPClientOptions configures the ws/h2/grpc client carriers.
 type HTTPClientOptions struct {
-	Path     string                           // request path (grpc: the service name, the request goes to <Path>/Tun)
-	Host     string                           // Host header / :authority (default: the peer address)
-	Headers  map[string]string                // extra request headers
-	Secure   bool                             // TLS (wss, h2, grpc over TLS); false = ws, h2c
-	DialHook func(net.Conn) (net.Conn, error) // dial hook on raw TCP socket before TLS/framing (fake-SNI)
-	TLS      TLSClientOptions
+	Path       string                           // request path (grpc: the service name, the request goes to <Path>/Tun)
+	Host       string                           // Host header / :authority (default: the peer address)
+	Headers    map[string]string                // extra request headers
+	Secure     bool                             // TLS (wss, h2, grpc over TLS); false = ws, h2c
+	DialHook   func(net.Conn) (net.Conn, error) // dial hook on raw TCP socket before TLS/framing (fake-SNI)
+	ProbeGuard []byte                           // 3.3.8, opt-in (both ends): stamp every tunnel request with the key-derived X-Request-Id token the guarded server demands
+	TLS        TLSClientOptions
 }
 
 // HTTPServerOptions configures the ws/h2/grpc server carriers.
 type HTTPServerOptions struct {
-	Path     string
-	Secure   bool   // serve TLS
-	CertFile string // empty with KeyFile empty = self-signed in memory
-	KeyFile  string
-	Decoy    string // http(s) URL every non-tunnel request is reverse-proxied to (3.3.6); empty = the nginx pages
+	Path       string
+	Secure     bool   // serve TLS
+	CertFile   string // empty with KeyFile empty = self-signed in memory
+	KeyFile    string
+	Decoy      string // http(s) URL every non-tunnel request is reverse-proxied to (3.3.6); empty = the nginx pages
+	ProbeGuard []byte // 3.3.8, opt-in (both ends): a tunnel request without a valid key-derived X-Request-Id token is answered by the decoy/nginx pages, never by the tunnel (probeguard.go)
 }
 
 func normPath(p string) string {
 	if p == "" {
-		p = "/wat"
+		return "/wat"
 	}
 	if p[0] != '/' {
 		p = "/" + p
 	}
-	return strings.TrimRight(p, "/")
+	if p = strings.TrimRight(p, "/"); p == "" {
+		return "/"
+	}
+	return p
 }
 
 func (o HTTPClientOptions) host(peer string) string {
@@ -75,7 +80,11 @@ func (o HTTPClientOptions) engine(alpn string) (*tlsEngine, error) {
 		t.DialHook = o.DialHook
 	}
 	if t.ServerName == "" && o.Host != "" {
-		t.ServerName, _, _ = strings.Cut(o.Host, ":")
+		if h, _, err := net.SplitHostPort(o.Host); err == nil {
+			t.ServerName = strings.Trim(h, "[]")
+		} else {
+			t.ServerName = strings.Trim(o.Host, "[]")
+		}
 	}
 	return newTLSEngine(t, alpn)
 }
@@ -113,15 +122,27 @@ func NewWSPoolClient(peer string, conns int, o HTTPClientOptions) (*TCPPoolClien
 		if err != nil {
 			return nil, err
 		}
-		w, err := wsClientHandshake(ctx, c, o.host(addr), path, o.Secure, o.Headers)
+		hdrs := o.Headers
+		if o.ProbeGuard != nil {
+			// probe guard (3.3.8): fresh token per dial over GET + the exact path the server checks
+			hdrs = make(map[string]string, len(o.Headers)+1)
+			for k, v := range o.Headers {
+				hdrs[k] = v
+			}
+			hdrs[probeGuardHdr] = probeGuardToken(o.ProbeGuard, "GET", path, time.Now())
+		}
+		w, err := wsClientHandshake(ctx, c, o.host(addr), path, o.Secure, hdrs)
 		if err != nil {
 			c.Close()
 			return nil, err
 		}
 		return w, nil
 	})
-	if c != nil && eng != nil {
-		c.tlsFn = eng.info
+	if c != nil {
+		c.noDirect = true
+		if eng != nil {
+			c.tlsFn = eng.info
+		}
 	}
 	return c, err
 }
@@ -131,6 +152,9 @@ func NewWSPoolServer(addr string, o HTTPServerOptions) (*TCPPoolServer, error) {
 	path := normPath(o.Path)
 	return newHTTPPoolServer(addr, o, func(l *httpListener) http.Handler {
 		return pathMux(path, l.decoy, func(w http.ResponseWriter, r *http.Request) bool {
+			if o.ProbeGuard != nil && !probeGuardOK(o.ProbeGuard, r, time.Now()) {
+				return false // probe guard (3.3.8): a 101 would be an active-probe oracle; fall through to the decoy
+			}
 			c, ok := wsServerUpgrade(w, r)
 			if c != nil {
 				l.push(c)
@@ -311,7 +335,9 @@ func newHTTPPoolServer(addr string, o HTTPServerOptions, mk func(*httpListener) 
 			l.Close()
 		}
 	}()
-	return newPoolServer(l), nil
+	ps := newPoolServer(l)
+	ps.noDirect = true
+	return ps, nil
 }
 
 // ---------------------------------------------------------------- h2 / grpc stream
@@ -384,7 +410,7 @@ func (c *h2Conn) SetWriteDeadline(time.Time) error { return nil }
 
 // wait blocks the server handler until the stream is closed (locally or by the peer), then waits briefly for an
 // in-flight Write so the ResponseWriter is never used after the handler returns.
-func (c *h2Conn) wait(ctx context.Context) {
+func (c *h2Conn) wait(ctx context.Context) bool {
 	select {
 	case <-c.done:
 	case <-ctx.Done():
@@ -394,7 +420,9 @@ func (c *h2Conn) wait(ctx context.Context) {
 	go func() { c.mu.Lock(); c.mu.Unlock(); close(locked) }()
 	select {
 	case <-locked:
+		return true
 	case <-time.After(2 * time.Second):
+		return false
 	}
 }
 
@@ -411,7 +439,7 @@ func newH2Client(peer string, conns int, o HTTPClientOptions, grpc bool) (*TCPPo
 	}
 	path := normPath(o.Path)
 	if grpc {
-		path += "/Tun"
+		path = strings.TrimRight(path, "/") + "/Tun"
 	}
 	scheme := "http"
 	var eng *tlsEngine
@@ -454,14 +482,28 @@ func newH2Client(peer string, conns int, o HTTPClientOptions, grpc bool) (*TCPPo
 						return nil, err
 					}
 					if o.DialHook != nil {
-						return o.DialHook(c)
+						c, err = o.DialHook(c)
 					}
-					return c, nil
+					if err == nil {
+						tcpConn.Store(&c)
+					}
+					return c, err
 				}}
 			if eng != nil {
-				tr.DialTLSContext = func(ctx context.Context, _, a string) (net.Conn, error) { return eng.dial(ctx, a) }
+				tr.DialTLSContext = func(ctx context.Context, _, a string) (net.Conn, error) {
+					c, err := eng.dial(ctx, a)
+					if err == nil {
+						tcpConn.Store(&c)
+					}
+					return c, err
+				}
 			}
-			rt, closeTr = tr, tr.CloseIdleConnections
+			rt, closeTr = tr, func() {
+				tr.CloseIdleConnections()
+				if cp := tcpConn.Load(); cp != nil {
+					(*cp).Close()
+				}
+			}
 		}
 		rctx, cancel := context.WithCancel(ctx)
 		pr, pw := io.Pipe()
@@ -473,6 +515,10 @@ func newH2Client(peer string, conns int, o HTTPClientOptions, grpc bool) (*TCPPo
 		req.Host, req.ContentLength = host, -1
 		for k, v := range o.Headers {
 			req.Header.Set(k, v)
+		}
+		if o.ProbeGuard != nil {
+			// probe guard (3.3.8): fresh token per request over POST + the exact path the server checks (grpc: /Tun)
+			req.Header.Set(probeGuardHdr, probeGuardToken(o.ProbeGuard, "POST", req.URL.Path, time.Now()))
 		}
 		if grpc {
 			req.Header.Set("Content-Type", "application/grpc")
@@ -508,8 +554,11 @@ func newH2Client(peer string, conns int, o HTTPClientOptions, grpc bool) (*TCPPo
 		}
 		return c, nil
 	})
-	if c != nil && eng != nil {
-		c.tlsFn = eng.info
+	if c != nil {
+		c.noDirect = true
+		if eng != nil {
+			c.tlsFn = eng.info
+		}
 	}
 	return c, err
 }
@@ -527,10 +576,13 @@ func NewGRPCPoolClient(peer string, conns int, o HTTPClientOptions) (*TCPPoolCli
 func h2Server(addr string, o HTTPServerOptions, grpc bool) (*TCPPoolServer, error) {
 	path := normPath(o.Path)
 	if grpc {
-		path += "/Tun"
+		path = strings.TrimRight(path, "/") + "/Tun"
 	}
 	return newHTTPPoolServer(addr, o, func(l *httpListener) http.Handler {
 		return pathMux(path, l.decoy, func(w http.ResponseWriter, r *http.Request) bool {
+			if o.ProbeGuard != nil && !probeGuardOK(o.ProbeGuard, r, time.Now()) {
+				return false // probe guard (3.3.8): the 200 would be an active-probe oracle; fall through to the decoy
+			}
 			fl, ok := w.(http.Flusher)
 			if !ok || r.Method != "POST" || r.ProtoMajor < 2 {
 				return false
@@ -559,8 +611,7 @@ func h2Server(addr string, o HTTPServerOptions, grpc bool) (*TCPPoolServer, erro
 				sc = newGRPCConn(c)
 			}
 			l.push(sc)
-			c.wait(r.Context())
-			if grpc {
+			if c.wait(r.Context()) && grpc {
 				w.Header().Set("Grpc-Status", "0")
 			}
 			return true

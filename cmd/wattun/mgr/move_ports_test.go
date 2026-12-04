@@ -1,0 +1,87 @@
+package mgr
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestMovePorts(t *testing.T) {
+	oldP := P
+	P.Conf = t.TempDir()
+	defer func() { P = oldP }()
+	w := func(n, ports string) {
+		os.WriteFile(filepath.Join(P.Conf, n+".yml"), []byte("mode: client\ncarrier: tcp\npairing: false\nports:\n"+ports), 0o600)
+	}
+	w("a", "  - \"39901:18999\"\n  - \"8443:443\"\n")
+	w("b", "  - \"2000\"\n")
+	if err := MovePorts("a", "b", []string{"8443:443"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := yamlOf("a"); got != "39901:18999" {
+		t.Errorf("a = %q", got)
+	}
+	if got := yamlOf("b"); got != "2000,8443:443" {
+		t.Errorf("b = %q", got)
+	}
+	if MovePorts("a", "b", []string{"39901:18999"}) == nil {
+		t.Error("moved the last port of a")
+	}
+	if MovePorts("b", "a", []string{"9"}) == nil {
+		t.Error("moved a port b does not forward")
+	}
+}
+
+func TestAllowHas(t *testing.T) {
+	for _, c := range []struct {
+		list, t string
+		want    bool
+	}{{"", "443", true}, {"443,2000-2010", "2005", true}, {"443", "443/udp", false}, {"53/udp", "53/udp", true}, {"18999", "443", false}} {
+		if allowHas(c.list, c.t) != c.want {
+			t.Errorf("allowHas(%q, %q) != %v", c.list, c.t, c.want)
+		}
+	}
+}
+
+func yamlOf(n string) string {
+	var out []string
+	for _, m := range YmlMaps(n) {
+		out = append(out, SpecYaml(m))
+	}
+	return strings.Join(out, ",")
+}
+
+// The Kharej side is often named differently ("iran" here, "kharej" there): the old lookup by the same name failed.
+func TestTwinByList(t *testing.T) {
+	for _, c := range []struct {
+		n     string
+		names []string
+		want  string
+	}{{"iran", []string{"kharej"}, "kharej"}, {"rws1", []string{"kharej", "rws1"}, "rws1"}, {"x", []string{"a", "b"}, "x"}, {"x", nil, "x"}} {
+		if got := twinByList(c.n, c.names); got != c.want {
+			t.Fatalf("%s %v: %s want %s", c.n, c.names, got, c.want)
+		}
+	}
+}
+
+// Live 4.0.11: Kharej said "tunnel" in the hello but listed only "tunnel-r" for this pairing.
+func TestTwinOf(t *testing.T) {
+	for _, c := range []struct {
+		hello string
+		names []string
+		want  string
+	}{{"tunnel", []string{"tunnel-r"}, "tunnel-r"}, {"tunnel", []string{"tunnel", "rws1"}, "tunnel"}, {"tunnel", nil, "tunnel"},
+		{"gaming", []string{"rws1"}, ""}, {"", []string{"a"}, ""}} {
+		if got := twinOf(c.hello, c.names, false); got != c.want {
+			t.Fatalf("%s %v: %q want %q", c.hello, c.names, got, c.want)
+		}
+	}
+	// a reverse tunnel edits the dialer: NAME-r when Kharej lists both halves
+	if got := twinOf("tunnel", []string{"tunnel", "tunnel-r"}, true); got != "tunnel-r" {
+		t.Fatalf("reverse: %q want tunnel-r", got)
+	}
+	if got := twinOf("tunnel", []string{"tunnel", "tunnel-r"}, false); got != "tunnel" {
+		t.Fatalf("forward: %q want tunnel", got)
+	}
+}

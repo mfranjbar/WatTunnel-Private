@@ -42,7 +42,7 @@ func newTCPRig(t *testing.T) *tcpRig {
 	al.setPorts([]int{target})
 	go func() {
 		for s := range srv.New {
-			go serve(s, 1, 65535, al)
+			go serve(s, 1, 65535, al, nil)
 		}
 	}()
 	uc, err := wat.NewUDPClient(us.Addr().String())
@@ -367,5 +367,31 @@ func TestQuotaPeriod(t *testing.T) {
 	snap := r2.snapshot("c")["7001"].(map[string]any)
 	if snap["quota_period"] != "month" || snap["quota_resets_at"].(int64) <= time.Now().Unix() {
 		t.Fatalf("snapshot: %v", snap)
+	}
+}
+
+func TestParseSizeRejectsOverflowAndNonFinite(t *testing.T) {
+	for _, bad := range []string{"NaN", "nan", "Inf", "+Inf", "infGB", "10000000TB", "-1GB", "abc"} {
+		if v, err := parseSize(bad); err == nil {
+			t.Errorf("parseSize(%q) = %d, want error", bad, v)
+		}
+	}
+}
+
+func TestApplyLimitsClearsRemovedQuotaUsage(t *testing.T) {
+	r := newRegistry()
+	r.loaded[7001] = 500
+	r.applyLimits([]limitSpec{{Port: 7001, Quota: 1000}})
+	st := r.get("s", 7001)
+	if st.qused.Load() != 500 {
+		t.Fatalf("initial qused = %d, want 500", st.qused.Load())
+	}
+	r.applyLimits(nil)
+	if st.qused.Load() != 0 || r.loaded[7001] != 0 {
+		t.Fatalf("removed quota retained usage: qused=%d loaded=%d", st.qused.Load(), r.loaded[7001])
+	}
+	r.applyLimits([]limitSpec{{Port: 7001, Quota: 1000}})
+	if st.qused.Load() != 0 {
+		t.Fatalf("re-added quota inherited stale usage %d", st.qused.Load())
 	}
 }

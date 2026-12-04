@@ -53,6 +53,10 @@ type PathNextChooser interface {
 	NextPath(interactive bool) int
 }
 
+type pathPacerModer interface {
+	PacerMode() (reliable, direct, anyRel, icmpClamp bool)
+}
+
 var ErrSessionDead = errors.New("wat: session closed")
 
 type Config struct {
@@ -73,8 +77,39 @@ type Config struct {
 	// dwell between flips. The zero value keeps the 1.7.0-3.2.x behavior (no gate, parity for every burst);
 	// cmd/wattun passes -fec-on-loss/-fec-off-loss (2 % / 0.5 %).
 	FECOnLoss, FECOffLoss float64
-	NoKex                 bool        // skip the forward-secrecy key exchange on this session (same as WAT_NO_KEX, but per session)
-	Bond                  PathTimings // multipath health/probe timings (server side; zero = production values)
+	// Repair (3.4.3) turns on the sliding-window coded repair (repair.go): a repair symbol every few data
+	// packets so the receiver rebuilds lost packets locally instead of waiting for the sender's loss timer
+	// and a retransmit round trip. Off by default; both ends need 3.4.3+ (a mixed pair exchanges no repair:
+	// symbols flow only after each side sees the peer's frRepairCap).
+	Repair bool
+	// RepairAsk (3.4.3, repair v2) adds the receiver-driven NACK layer on top of Repair: the receiver names
+	// its missing pns (frRepairAsk) and the sender answers with a targeted symbol covering exactly those pns.
+	// The v1 diagnosis was coverage thinness — at the adaptive spacing a 32-packet window sees ~1.3 covering
+	// symbols, so ~half the holes were never covered; the ask closes that by naming the holes. Requires
+	// Repair (a no-op otherwise); experimental, gated on the kill-harness verdict, no flag yet.
+	RepairAsk bool
+	// FastRtx (3.4.3) is the fast-retransmit experiment: a packet the peer's ACKs have named as a gap
+	// (a larger pn acked while it is not) fastRtxGaps times in a row is declared lost immediately
+	// instead of waiting for the loss timer. Sender-local policy reading ACK info that already
+	// exists — no wire change, an old peer needs nothing. Inactive on reliable/direct carriers, where
+	// spurious retransmits were costly (cc.go relLossMul history). Off by default.
+	FastRtx bool
+	// BurstCap (3.4.3) caps the pacer's token bucket in bytes (0 = off, the dynamic ceiling rate*0.005+64 KB
+	// for datagram carriers). That ceiling is how much a late pump tick can release in one wakeup: with it,
+	// a late tick dumped ~94 KB onto the link at once and the link queue read a 60 ms p99 that an interactive
+	// echo queues behind during bulk (phase-1 diag, 2026-11-21). The cap is raised to one packet, so steady
+	// bulk is untouched (tokens sit below one packet in 100 % of busy ticks). Opt-in, sender-local, no wire
+	// change.
+	BurstCap float64
+	// RateTune (3.4.3) retunes the delay-AIMD pair: the cut becomes gentler (x0.97 instead of x0.93) and fires
+	// only when the tick-avg RTT GREW over the previous tick, so a standing queue at a stable size stops
+	// triggering cuts and the rate settles near link rate instead of sawing between drain and refill (diagcc,
+	// 2026-11-21: 19-44 cuts per 16-32 MB, average 5.3-7.3 MB/s of a ~9.4-9.7 ceiling). The trade is a standing
+	// queue (elevated srtt). Still delay-based only: loss never cuts. Opt-in, sender-local, no wire change; off
+	// keeps today's behavior byte-identical.
+	RateTune bool
+	NoKex    bool        // skip the forward-secrecy key exchange on this session (same as WAT_NO_KEX, but per session)
+	Bond     PathTimings // multipath health/probe timings (server side; zero = production values)
 	// AllowClients (W10, 3.3.0) is the server-side client allowlist: a new session is admitted only from a source IP
 	// inside one of these prefixes. The check runs before admit on the unauthenticated packet, so even a valid packet
 	// from a non-allowed source is dropped. Empty = every source (the pre-3.3.0 behavior). Only a carrier that reports
@@ -100,8 +135,14 @@ type Config struct {
 	// collapsed to 95% loss until a ~5 min cooldown). Both ends need it only if BOTH are idle-quiet;
 	// a single-sided raise already halves the rate.
 	PingEvery time.Duration
+	// LegacyMaskFlip restores the 2.x masked/plain guessing: a client flips its header form after 3 s of silence
+	// (and again on a 30 s mid-session reset) so an old peer that only speaks the other form can be joined.
+	// 3.3.8: default OFF. The automatic flip was a cleartext downgrade - a censor only had to drop packets for
+	// ~3 s at flow start and the client exposed the session id and packet number in plain, and the server then
+	// latched to the peer's form per authenticated packet. Joining a pre-3.0 peer is an explicit opt-in now.
+	LegacyMaskFlip bool
 	// NoMask sends and expects the plain packet header (session id and packet number in clear). The default masks
-	// both (hdrmask.go) and falls back to the plain form against a peer older than 3.0.0.
+	// both (hdrmask.go); with -legacy-mask-flip the client still guesses against a peer older than 3.0.0.
 	NoMask bool
 	// NoShape turns off the random padding of small packets and the jitter on the idle keepalive (hdrmask.go).
 	NoShape bool
@@ -112,7 +153,11 @@ type Config struct {
 	// measured 2026-10-27 as 148-214 MB of live heap for 8 streams on a 894 MB box. Windows are receiver-driven, so
 	// each end bounds the direction it receives; set it on both ends to bound both.
 	WinMax uint64
-	Logf   func(string, ...any)
+	// Pairing (3.5.0, Scepter phase A) attaches a pairing credential to this session: the client may then open the
+	// reserved scepter stream (sid 0) and speak the JSONL management plane (scepter.go). nil = unpaired, exactly the
+	// pre-3.5 behavior: no scepter stream is ever opened, so an old peer never sees sid 0 (both ends need 3.5.0).
+	Pairing *PairingConfig
+	Logf    func(string, ...any)
 }
 
 type Stats struct {
@@ -130,6 +175,7 @@ type Stats struct {
 	DgramFragmented, DgramReassembled          uint64 // datagrams sent in pieces / rebuilt from pieces (2.5.0)
 	FecSent, FecRecovered                      uint64
 	FecState                                   string  // F11 loss gate: "on" while this end sends parity, else "off"
+	RepairSent, RepairRecovered                uint64  // sliding-window coded repair symbols sent / holes rebuilt (3.4.3)
 	PadBytes                                   uint64  // W7 data-shaping padding added (frame + filler), 3.3.0
 	NoiseSent, NoiseBytes                      uint64  // F13 idle-noise packets sent and their wire bytes, 3.3.0
 	CeilingBps, LossPct                        float64 // loss-aware soft ceiling (0 = none); last judged interval loss in percent
@@ -153,6 +199,7 @@ type sentPkt struct {
 	lane   int  // path it was sent on (the ICMP lane, or the bond path)
 	done   bool // acked or declared lost
 	lost   bool // declared lost (bond: a late ack still proves the path alive)
+	gaps   int  // consecutive ACKs that named a larger pn while this one was unacked (fast retransmit, 3.4.3); dies with done
 	rtx    bool // carries resent stream data (a pinned pool sends it on any connection, not the stream's own)
 }
 
@@ -199,22 +246,26 @@ type Session struct {
 	lanes    []int
 
 	// receive state
-	rxAny     bool
-	rxLargest uint64
-	rxRing    []uint64 // replay window: 1024 packets, or reliableReplayWin for a Profile.Reliable carrier
-	replayWin uint64
-	ackMax    int // SACK ranges per ACK frame (the wire format allows 64)
-	rxKeep    int // received ranges remembered
-	ackEvery  int // ack after this many ack-eliciting packets (or 2 ms)
-	rxRanges  rangeSet
-	rxSince   []uint64 // reliable: packet numbers received since the last ACK (lateAck reports the ones it leaves out)
-	rxLate    rangeSet // reliable: received packets no ACK has reported yet, below the newest ackMax ranges
-	lateAck   bool
-	rxAt      time.Time
-	ackPend   int
-	ackSince  time.Time
-	lastRecv  time.Time // cleared after 30 s of silence (the session then counts as dead)
-	lastAuth  time.Time // same, never cleared: what LastRecv reports
+	rxAny      bool
+	rxLargest  uint64
+	rxRing     []uint64 // replay window: 1024 packets, or reliableReplayWin for a Profile.Reliable carrier
+	replayWin  uint64
+	ackMax     int // SACK ranges per ACK frame (the wire format allows 64)
+	rxKeep     int // received ranges remembered
+	ackEvery   int // ack after this many ack-eliciting packets (or 2 ms)
+	rxRanges   rangeSet
+	rxSince    []uint64 // reliable: packet numbers received since the last ACK (lateAck reports the ones it leaves out)
+	rxLate     rangeSet // reliable: received packets no ACK has reported yet, below the newest ackMax ranges
+	lateAck    bool
+	curRxPN    uint64    // packet number currently being handled (under s.mu)
+	dupCheckAt time.Time // recvLoop-owned throttle for duplicate-PN frBoot recovery checks
+	rxAt       time.Time
+	ackPend    int
+	ackSince   time.Time
+	lastRecv   time.Time // cleared after 30 s of silence (the session then counts as dead)
+	srcPort    int       // server: last UDP source port of the peer, for udp-hop detection (3.3.9)
+	srcHops    int       // server: how often that port changed
+	lastAuth   time.Time // same, never cleared: what LastRecv reports
 
 	streams       map[uint64]*Stream
 	tomb          map[uint64]time.Time
@@ -234,7 +285,7 @@ type Session struct {
 	pingGap       time.Duration // idle time before the next keepalive: PingEvery, re-rolled after each ping (nextPingGap)
 	hk            []byte        // header-mask key (nil: NoMask)
 	masked        atomic.Bool   // seal outgoing packets with a masked header: the client's guess, the server's echo of what it received
-	maskFlip      time.Time     // client: when the masked/plain guess last changed while no packet had authenticated
+	maskFlip      time.Time     // client: when the masked/plain guess last changed while no packet had authenticated (-legacy-mask-flip only)
 	peerMaskOK    atomic.Bool   // the peer's padding carried the "I read masked headers" byte (hdrmask.go): a client that guessed plain then switches to masked for good
 	stats         Stats
 	openBuf       []byte
@@ -244,6 +295,7 @@ type Session struct {
 	winExtra      uint64   // sum over streams of (win - streamWindow): the auto-tuned growth in use
 	winSlack      uint64   // bytes a peer's largest datagram may overshoot the advertised stream window
 	maxPlain      int      // plaintext bytes per datagram: cfg.MaxPayload - header - tag
+	explicitMTU   bool     // caller provided Config.MaxPayload > 0
 	plainBuf      []byte   // reused packet assembly buffer (nextPacket runs under s.mu)
 	txNonce       [12]byte // seal runs under s.mu; kept here because an array passed to the AEAD interface escapes to the heap
 	loopNonce     [12]byte // sealOut's nonce: used only by the send loop, outside s.mu
@@ -263,22 +315,29 @@ type Session struct {
 	spFree        []*sentPkt
 	ackRs         []rng // parsed ACK ranges, valid for one parse
 
-	fec      *fecState   // nil unless Config.FEC
-	padAllow float64     // W7: banked padding budget (bytes), refilled by stream bytes sent
-	noise    *noiseState // F13: idle-noise budget, nil unless Config.NoiseBps > 0
-	noiseBuf []byte      // F13: packet assembly scratch for a noise packet
-	lastUser time.Time   // last packet carrying user data (stream/datagram), either direction: the idle clock
-	hedgeTok float64     // bytes of hedging allowed: ~8% of what was sent
+	fec      *fecState    // nil unless Config.FEC
+	repair   *repairState // nil unless Config.Repair (3.4.3 coded downlink)
+	padAllow float64      // W7: banked padding budget (bytes), refilled by stream bytes sent
+	noise    *noiseState  // F13: idle-noise budget, nil unless Config.NoiseBps > 0
+	noiseBuf []byte       // F13: packet assembly scratch for a noise packet
+	lastUser time.Time    // last packet carrying user data (stream/datagram), either direction: the idle clock
+	hedgeTok float64      // bytes of hedging allowed: ~8% of what was sent
 	bootAt   time.Time
 	peerBoot uint64
 	wake     chan struct{}
 
-	dq      [][]byte // encoded frDgram frames waiting to go out (unreliable, bounded)
-	dqBytes int
-	dgIn    chan Datagram
-	fragID  uint64               // next id for a fragmented datagram
-	reasm   map[fragKey]*fragBuf // datagrams being rebuilt from pieces
-	dbuf    []byte               // scratch: datagram frames chosen for the packet being built
+	// Bifrost frEndpoint (3.3.9, client only): the bond legs whose name carries ":down" — this end never sends
+	// on them, so it announces each one's bound receive port to the server (epAt: last announce, endpointEvery).
+	epLegs []int
+	epAt   time.Time
+
+	dq             [][]byte // encoded frDgram frames waiting to go out (unreliable, bounded)
+	dqBytes        int
+	dgIn           chan Datagram
+	fragID         uint64               // next id for a fragmented datagram
+	reasm          map[fragKey]*fragBuf // datagrams being rebuilt from pieces
+	lastReasmPrune time.Time
+	dbuf           []byte // scratch: datagram frames chosen for the packet being built
 
 	// multipath (nil/empty for every single-carrier PacketIO)
 	chooser  PathChooser
@@ -299,7 +358,8 @@ type pathCC struct {
 	largest      uint64
 	have         bool
 	reliable     bool
-	ackOnly      int // ack-only packets since the last PING on this path
+	spread       bool // Profile.Spread: the path reorders by design, loss by age only
+	ackOnly      int  // ack-only packets since the last PING on this path
 }
 
 func NewSession(cfg Config, pio PacketIO) (*Session, error) {
@@ -329,12 +389,13 @@ func NewSession(cfg Config, pio PacketIO) (*Session, error) {
 	if prof.MaxMTU > hi {
 		hi = prof.MaxMTU
 	}
+	explicitMTU := cfg.MaxPayload > 0
 	if cfg.MaxPayload == 0 {
 		cfg.MaxPayload = MaxPayload
 		if prof.MTU > 0 {
 			cfg.MaxPayload = prof.MTU
 		}
-		if cfg.Direct && prof.Reliable && prof.MaxMTU >= directMTU {
+		if cfg.Direct && prof.Reliable && !prof.NoDirect && prof.MaxMTU >= directMTU {
 			// A direct pool has no CDN or middlebox to fit: 16 KB datagrams cut the packets, acks and seals per byte
 			// by 4 against the 4 KB default (2.5.0). Any peer version reads them (the pool frame takes up to 64 KB).
 			cfg.MaxPayload = directMTU
@@ -371,9 +432,10 @@ func NewSession(cfg Config, pio PacketIO) (*Session, error) {
 		kexGrace: kexGrace, kexGiveUp: kexGiveUp, probeAfter: kexProbeAfter, probeFor: kexProbeFor,
 		laneSeen: map[int]time.Time{}, streams: map[uint64]*Stream{}, tomb: map[uint64]time.Time{},
 		nextSID: 1, now: time.Now(), wake: make(chan struct{}, 1),
-		cc:       newCC(cfg.InitBps, cfg.MinBps, cfg.MaxBps, cfg.Slack),
-		maxPlain: cfg.MaxPayload - overhead,
-		winSlack: uint64(hi - overhead),
+		cc:          newCC(cfg.InitBps, cfg.MinBps, cfg.MaxBps, cfg.Slack),
+		maxPlain:    cfg.MaxPayload - overhead,
+		explicitMTU: explicitMTU,
+		winSlack:    uint64(hi - overhead),
 	}
 	s.pingGap, s.maskFlip = cfg.PingEvery, time.Now()
 	hp := HostProfile()
@@ -387,6 +449,9 @@ func NewSession(cfg Config, pio PacketIO) (*Session, error) {
 		s.masked.Store(!cfg.Server)
 	}
 	s.cc.reliable = prof.Reliable
+	s.cc.spread = prof.Spread
+	s.cc.burstCap = cfg.BurstCap
+	s.cc.rateTune = cfg.RateTune
 	s.cc.direct = prof.Reliable && cfg.Direct && !noDirect
 	s.pin = s.cc.direct && !noPin && !isChooser(pio)                      // a chooser routes by its own lanes; PinLaneBase means another path there
 	if prof.Reliable && cfg.MinBps == 2e5 && cfg.InitBps > s.cc.minRate { // default floor: never pace a TCP pool below its start rate
@@ -419,19 +484,42 @@ func NewSession(cfg Config, pio PacketIO) (*Session, error) {
 		s.chooser = ch
 		s.pcc = make([]pathCC, ch.NumPaths())
 		s.smpBuf = make([]*sentPkt, ch.NumPaths())
+		maxHi := hi
 		for i := range s.pcc {
-			s.pcc[i].reliable = ch.PathProfile(i).Reliable
+			pp := ch.PathProfile(i)
+			s.pcc[i].reliable = pp.Reliable
+			s.pcc[i].spread = pp.Spread
+			s.cc.spread = s.cc.spread || pp.Spread
+			if pp.MaxMTU > maxHi {
+				maxHi = pp.MaxMTU
+			}
 		}
+		s.winSlack = uint64(maxHi - overhead)
 		s.ackMax, s.rxKeep = 64, 512 // two paths reorder and double the holes: report as many ranges as the wire allows
+		s.lateAck = !noLateAck       // 3.3.8: report older multipath holes too, even when a datagram leg is in the bond
 		s.fb, _ = pio.(PathFeedback)
 		if pr, ok := pio.(PathProber); ok {
 			pr.SetProber(s.probePath)
+		}
+		s.syncBondPacer()
+	}
+	if !cfg.Server { // Bifrost (3.3.9): which bond legs are ":down" — the client announces their receive endpoints
+		// (read outside the chooser block: only a bond implements PathDirs, but the emit path below is io-shaped)
+		if pd, ok := pio.(PathDirs); ok {
+			for i, d := range pd.PathDirs() {
+				if d == DirDown {
+					s.epLegs = append(s.epLegs, i)
+				}
+			}
 		}
 	}
 	s.cc.maxPlain = s.maxPlain
 	if cfg.FEC {
 		s.fec = newFec()
 		s.fec.gate.onLoss, s.fec.gate.offLoss = cfg.FECOnLoss, cfg.FECOffLoss // F11: zero = no gate (3.3.0)
+	}
+	if cfg.Repair {
+		s.repair = newRepair()
 	}
 	if cfg.NoiseBps > 0 {
 		// L2: the idle clock exists only for -noise; with noise off the session does no lastUser bookkeeping at all.
@@ -596,6 +684,54 @@ func (s *Session) appendKex(p []byte, now time.Time) []byte {
 	return append(append(p, frKex), s.kexPub...)
 }
 
+// endpointEvery is the frEndpoint re-announce cadence (Bifrost, 3.3.9). The announced port never changes within
+// a session (the ":down" kid's socket is bound once), so the repeat is pure loss redundancy; like the boot frame
+// it rides packets that go out anyway instead of waking an idle sender (an idle tunnel must not grow a 2 pkt/s
+// heartbeat — see the bootEvery comment in build).
+const endpointEvery = 500 * time.Millisecond
+
+// appendEndpoint adds one frEndpoint frame per ":down" leg as the LAST frames of an uplink packet, after frKex
+// (an older peer stops parsing at either unknown type, which is exactly the wire-safety rule the frame rules
+// require; both ends need 3.3.9 for ":up"/":down" to be honored, and a mixed pair degrades gracefully: the old
+// server ignores the frame and never sends down the ":down" leg). The announce goes out on the first uplink
+// packet and again every endpointEvery while packets flow; it is never the reason a packet goes out. The port
+// comes from the leg's own bound socket; no IP is ever written — the server binds the announce to the packet's
+// authenticated source address (see appendKex's guards for why the packet may still be emitted without it).
+func (s *Session) appendEndpoint(p []byte, now time.Time) []byte {
+	if len(s.epLegs) == 0 || (!s.epAt.IsZero() && now.Sub(s.epAt) < endpointEvery) {
+		return p
+	}
+	lp, ok := s.io.(PathEndpoints)
+	if !ok {
+		return p
+	}
+	// bound the announce like appendKex bounds the kex: a full-size packet plus one frame per leg would exceed
+	// maxPlain, and the oversized datagram rides no sendable path (ip fragmentation on udp, over the route MTU
+	// on icmp) — found by the 2026-11-20 review (defect 3); bail without touching epAt, the next packet retries
+	total := 0
+	for _, i := range s.epLegs {
+		port := lp.PathLocalPort(i)
+		if port <= 0 || port > 65535 {
+			return p // the leg's socket has no port yet (or none at all): retry on a later packet
+		}
+		total += 1 + uvlen(uint64(i)) + 2
+	}
+	if len(p)+total > s.maxPlain {
+		return p
+	}
+	q := p
+	for _, i := range s.epLegs {
+		port := lp.PathLocalPort(i)
+		q = append(q, frEndpoint)
+		q = appendUv(q, uint64(i))
+		var pb [2]byte
+		binary.BigEndian.PutUint16(pb[:], uint16(port))
+		q = append(q, pb[:]...)
+	}
+	s.epAt = now
+	return q
+}
+
 func (s *Session) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -645,7 +781,10 @@ func (s *Session) Load() (streams, inflight int) {
 	return len(s.streams), s.inflight
 }
 
-// OpenStream starts a new stream (client side).
+// OpenStream starts a new stream (client side). Stream id 0 is NEVER handed out here: it is reserved for the
+// scepter management stream (3.5.0, plan D2 — nextSID starts at 1, and the wrap guard below keeps it off 0 even
+// after 2^64 stream ids). User streams therefore always have id >= 1, and an unpaired session simply never opens
+// sid 0, which is the whole wire-compatibility story: an old peer cannot even see the reservation.
 func (s *Session) OpenStream() (*Stream, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -655,9 +794,53 @@ func (s *Session) OpenStream() (*Stream, error) {
 	if len(s.streams) >= maxStreams {
 		return nil, ErrTooManyConns
 	}
+	if s.nextSID == 0 { // wrapped past 2^64-1: skip the reserved id instead of colliding with the scepter stream
+		s.nextSID = 1
+	}
 	id := s.nextSID
 	s.nextSID++
 	return s.newStream(id), nil
+}
+
+// OpenScepter opens the reserved management stream at sid 0 (3.5.0, Scepter phase A). It is an ordinary reliable
+// Stream — no new frame type — and only a session built with Config.Pairing may open it, so a mixed-version pair
+// (the old end has no pairing material) exchanges zero scepter traffic and keeps today's behavior byte-identical.
+func (s *Session) OpenScepter() (*Stream, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrSessionDead
+	}
+	if s.cfg.Pairing == nil {
+		return nil, ErrNoPairing
+	}
+	if _, exists := s.streams[0]; exists {
+		return nil, ErrTooManyConns // one scepter stream per session
+	}
+	return s.newStream(0), nil
+}
+
+// Paired reports whether this session carries a pairing credential (i.e. OpenScepter is allowed).
+func (s *Session) Paired() bool { return s.cfg.Pairing != nil }
+
+// CloseScepter kills the reserved sid-0 stream only — the ENGINE half of instant revocation (F8-revoke,
+// 2026-11-22): the caller (cmd/wattun's .pairing poller, via ScepterState.ReloadPairing for the streams its
+// state serves) tears down the management plane while the session and every user stream keep running, because
+// the tunnel PSK is unchanged. The peer's scepter stream dies with the frRst, exactly like a Reset; no sid-0
+// stream, nothing to do. Not a wrapper around Stream.Reset: that locks the session itself, and we hold it.
+func (s *Session) CloseScepter() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.streams[0]
+	if !ok || st.dead {
+		return
+	}
+	var f []byte
+	f = append(f, frRst)
+	f = appendUv(f, st.id)
+	s.ctrl = append(s.ctrl, f)
+	s.kick()
+	s.killStream(st, ErrReset)
 }
 
 // Accept waits for a stream opened by the peer (server side).
@@ -785,6 +968,11 @@ func (s *Session) pump() {
 		}
 		if s.fec != nil {
 			if o, ok := s.fecDue(now); ok {
+				batch = append(batch, o)
+			}
+		}
+		if s.repair != nil {
+			if o, ok := s.repairDue(now); ok {
 				batch = append(batch, o)
 			}
 		}
@@ -1005,30 +1193,46 @@ func (s *Session) build(now time.Time) (outPkt, bool) {
 		sp.ctrl = append(sp.ctrl, pingFrame)
 	}
 	if canData {
-		// Datagrams go before stream data (they are interactive), but as the LAST frames of the packet so an old
-		// peer that stops at the unknown type still sees everything before it. While streams have work, datagrams
-		// take at most half of what is left, so a datagram flood cannot starve a bulk transfer.
-		dbuf := s.dbuf[:0]
-		if len(s.dq) > 0 {
-			dbuf = s.takeDgrams(dbuf, s.maxPlain-len(p), s.hasStreamWork())
-			s.dbuf = dbuf[:0]
-		}
 		pathMTU := s.maxPlain
 		if nc, ok := s.chooser.(PathNextChooser); ok {
-			p := nc.NextPath(false)
-			prof := s.chooser.PathProfile(p)
+			np := nc.NextPath(false)
+			prof := s.chooser.PathProfile(np)
 			if prof.MaxMTU > 0 {
 				limit := prof.MaxMTU - overhead
-				if prof.MTU > 0 && prof.MTU-overhead > pathMTU {
-					pathMTU = prof.MTU - overhead
+				if prof.NoDirect && prof.MTU > 0 && prof.MTU-overhead < limit {
+					limit = prof.MTU - overhead
 				}
-				if prof.Reliable && limit >= directMTU-overhead {
-					pathMTU = directMTU - overhead
+				if !s.explicitMTU {
+					if prof.MTU > 0 && prof.MTU-overhead > pathMTU {
+						pathMTU = prof.MTU - overhead
+					}
+					if prof.Reliable && !prof.NoDirect && limit >= directMTU-overhead {
+						pathMTU = directMTU - overhead
+					}
 				}
 				if pathMTU > limit {
 					pathMTU = limit
 				}
+			} else if !s.explicitMTU && pathMTU > MaxPayload-overhead {
+				pathMTU = MaxPayload - overhead
 			}
+			// Hornet-MTU (3.3.9, -mtu-adapt): the path whose big packets a filter drops keeps its own sender-side
+			// ceiling while the clamp holds; take min with the profile limit. No wire signal — the peer accepts
+			// smaller packets without any frame, so a single end may enable it and mixed versions are safe. The
+			// clamp auto-expires (hornetClampHold) and the detector re-fires if the losses persist.
+			if cl, ok := s.chooser.(PathClamp); ok {
+				if c := cl.PathClamp(np); c > 0 && pathMTU > c-overhead {
+					pathMTU = c - overhead
+				}
+			}
+		}
+		// Datagrams go before stream data (they are interactive), but as the LAST frames of the packet so an old
+		// peer that stops at the unknown type still sees everything before it. While streams have work, datagrams
+		// take at most half of what is left, so a datagram flood cannot starve a bulk transfer.
+		dbuf := s.dbuf[:0]
+		if len(s.dq) > 0 && pathMTU > len(p) {
+			dbuf = s.takeDgrams(dbuf, pathMTU-len(p), s.hasStreamWork())
+			s.dbuf = dbuf[:0]
 		}
 		room := pathMTU - len(dbuf)
 		for room-len(p) > 40 {
@@ -1097,6 +1301,24 @@ func (s *Session) build(now time.Time) (outPkt, bool) {
 		lane = PinLaneBase + pinSlot
 	}
 	p = s.appendKex(p, now)
+	capped := false
+	if len(p) > 0 && s.repair != nil {
+		n := len(p)
+		p = s.repairCapDue(p, now)
+		// a 3.3.9-3.4.2 peer stops parsing at frRepairCap and a new one stops after frEndpoint, so the two never
+		// share a packet: the endpoint waits for the next packet (it is not marked sent)
+		capped = len(p) > n
+		// frRepairAsk follows the SAME slot rule (review 999ef51): it is the last frame an old peer could
+		// stop at, so when an ask rides this packet the endpoint waits too. The ask may follow the cap in
+		// the same packet — an old peer has already stopped at the cap, a new peer reads through it — which
+		// is why the ask extends the cap's slot instead of taking its own turn first.
+		n = len(p)
+		p = s.repairAskDue(p, now)
+		capped = capped || len(p) > n
+	}
+	if len(p) > 0 && !capped {
+		p = s.appendEndpoint(p, now) // Bifrost frEndpoint (3.3.9): LAST frames of an uplink packet, after frKex
+	}
 	if len(p) == 0 {
 		s.freeSent(sp)
 		return outPkt{}, false
@@ -1112,10 +1334,16 @@ func (s *Session) build(now time.Time) (outPkt, bool) {
 		p = s.shapeData(n, p)
 	}
 	out, pn := s.frame(p)
+	if cap(p) > cap(s.plainBuf) {
+		s.plainBuf = p[:0]
+	}
 	size := len(out) + tagLen + ipIcmpHdr
 	if len(sp.frames) > 0 || len(sp.ctrl) > 0 || sp.dgram {
 		if s.fec != nil && (len(sp.frames) > 0 || sp.dgram) {
 			s.fecNoteSent(pn, p)
+		}
+		if s.repair != nil && (len(sp.frames) > 0 || sp.dgram) {
+			s.repairNoteSent(pn, p)
 		}
 		sp.pn, sp.at, sp.size, sp.lane = pn, now, size, lane
 		s.sent = append(s.sent, sp)
@@ -1262,7 +1490,7 @@ func (s *Session) pathLost(sp *sentPkt, delay, lt time.Duration, now time.Time) 
 		// triggered this check came over another path, which may simply be faster. Leave it to the path's PTO.
 		return false
 	}
-	if !pc.reliable && pc.largest-sp.pn >= 4 {
+	if !pc.reliable && !pc.spread && pc.largest-sp.pn >= 4 {
 		return true
 	}
 	if pc.srtt == 0 && lt < unsampledRTT {
@@ -1340,9 +1568,21 @@ func (s *Session) pathAcked(acked []*sentPkt, largest uint64, delay time.Duratio
 			}
 		}
 		for i := range s.pcc {
-			if m := s.pcc[i].minRTT; m > 0 && (ref == 0 || m < ref) {
+			pc := &s.pcc[i]
+			if m := pc.minRTT; m > 0 && now.Sub(pc.at) < 5*time.Second && (ref == 0 || m < ref) {
 				ref = m
 			}
+		}
+		if ref == 0 {
+			for i := range s.pcc {
+				if m := s.pcc[i].minRTT; m > 0 && (ref == 0 || m < ref) {
+					ref = m
+				}
+			}
+		}
+		if ref > 0 && s.cc.minRTT > 0 && ref > s.cc.minRTT && now.Sub(s.cc.minRTTAt) > 5*time.Second {
+			// A faster leg went silent/dead; raise the normalized baseline to the fastest active leg so PROBE_RTT does not deadlock.
+			s.cc.minRTT, s.cc.minRTTAt = ref, now
 		}
 		if floor > 0 && ref > 0 {
 			norm = max(rtt-floor+ref, time.Microsecond)
@@ -1350,21 +1590,58 @@ func (s *Session) pathAcked(acked []*sentPkt, largest uint64, delay time.Duratio
 			norm = rtt
 		}
 	}
-	var hi time.Duration
+	var hi, hiMin time.Duration
 	for i := range s.pcc {
-		if pc := &s.pcc[i]; pc.srtt > hi && now.Sub(pc.at) < 5*time.Second {
-			hi = pc.srtt
+		if pc := &s.pcc[i]; now.Sub(pc.at) < 5*time.Second {
+			if pc.srtt > hi {
+				hi = pc.srtt
+			}
+			if pc.minRTT > hiMin {
+				hiMin = pc.minRTT
+			}
 		}
 	}
 	s.cc.pathRTT = hi
+	s.cc.pathMinRTT = hiMin
 	return norm
+}
+
+func (s *Session) syncBondPacer() {
+	pm, ok := s.io.(pathPacerModer)
+	if !ok {
+		return
+	}
+	rel, dir, anyRel, icmpClamp := pm.PacerMode()
+	s.cc.anyRel = anyRel
+	if rel && !s.cc.reliable {
+		s.cc.reliable = true
+		s.cc.resetBW()
+		if s.cfg.MinBps == 2e5 && s.cc.minRate < 8e6 {
+			s.cc.minRate = min(8e6, s.cfg.MaxBps)
+			if s.cc.rate < s.cc.minRate {
+				s.cc.rate = s.cc.minRate
+			}
+		}
+	} else if !rel && s.cc.reliable {
+		s.cc.reliable = false
+		s.cc.draining = false
+		s.cc.probeLowAt = time.Time{}
+		s.cc.minRate = s.cc.hardMin
+		if icmpClamp && s.cc.rate > ICMPPathBps {
+			s.cc.rate = min(ICMPPathBps, s.cfg.MaxBps)
+		}
+	}
+	s.cc.direct = dir && !noDirect
 }
 
 // timers: loss on tail packets, keepalive, pacing adjustments, tombstone pruning.
 func (s *Session) timers(now time.Time) {
+	if s.chooser != nil {
+		s.syncBondPacer()
+	}
 	s.cc.inflight = s.inflight // PROBE_RTT drains until this reaches its floor
 	s.cc.tick(now)
-	if s.backlog != nil && s.cc.reliable { // a pool connection died: what it held is gone, resend old packets now
+	if s.backlog != nil && (s.cc.reliable || s.cc.anyRel) { // a pool connection died: what it held is gone, resend old packets now
 		var d uint64
 		if s.deathIO != nil {
 			d = s.deathIO.ConnDeaths() // only this carrier's churn wakes the repair
@@ -1397,16 +1674,16 @@ func (s *Session) timers(now time.Time) {
 	if now.Sub(s.lastSend) > s.pingGap {
 		s.wantPing = true
 	}
-	if s.hk != nil && !s.cfg.Server && s.lastAuth.IsZero() && now.Sub(s.maskFlip) > 3*time.Second {
-		s.masked.Store(!s.masked.Load()) // nothing answered yet: the peer may speak only the other header form
+	if s.hk != nil && s.cfg.LegacyMaskFlip && !s.cfg.Server && s.lastAuth.IsZero() && now.Sub(s.maskFlip) > 3*time.Second {
+		s.masked.Store(!s.masked.Load()) // -legacy-mask-flip: the peer may speak only the other header form
 		s.maskFlip = now
 	}
 	// Silence this long means the session is dead: reset it and let it rebuild. A raised -ping-every means longer
 	// legitimate silences (both ends ping on their own value), so scale with it like Server.IdleTimeout does -
 	// otherwise -ping-every 40/60 killed every open stream every 30 s (2026-10-29).
 	if !s.lastRecv.IsZero() && now.Sub(s.lastRecv) > max(30*time.Second, 3*s.cfg.PingEvery) {
-		if s.hk != nil && !s.cfg.Server {
-			s.masked.Store(!s.masked.Load()) // a peer downgraded or upgraded while we were silent
+		if s.hk != nil && s.cfg.LegacyMaskFlip && !s.cfg.Server {
+			s.masked.Store(!s.masked.Load()) // -legacy-mask-flip: a peer downgraded or upgraded while we were silent
 			s.peerMaskOK.Store(false)
 			s.maskFlip = now
 		}
@@ -1424,6 +1701,10 @@ func (s *Session) timers(now time.Time) {
 				delete(s.tomb, id)
 			}
 		}
+	}
+	if len(s.reasm) > 0 && now.Sub(s.lastReasmPrune) >= fragKeep {
+		s.lastReasmPrune = now
+		s.pruneReasm(now)
 	}
 	for l, t := range s.laneSeen {
 		if now.Sub(t) > 20*time.Second {
@@ -1508,7 +1789,8 @@ func (s *Session) lose(sp *sentPkt) {
 	sp.done, sp.lost = true, true
 	s.cc.lostN++
 	s.cc.diag.Lost++
-	if s.cc.reliable && s.chooser == nil && (len(sp.frames) > 0 || len(sp.ctrl) > 0) {
+	relLane := s.chooser == nil || (sp.lane >= 0 && sp.lane < len(s.pcc) && s.pcc[sp.lane].reliable)
+	if s.cc.reliable && relLane && (len(sp.frames) > 0 || len(sp.ctrl) > 0) {
 		// Remember it: the packet is the oldest in flight, so compact frees it at once, and a late ack (TCP delivered
 		// it after all) could otherwise never be matched (2.4.9 missed most of them).
 		if len(s.lostRing) >= lostRingMax {
@@ -1518,10 +1800,19 @@ func (s *Session) lose(sp *sentPkt) {
 	}
 	s.inflight -= sp.size
 	if s.fb != nil {
-		s.fb.OnLoss(sp.lane)
+		// Hornet-MTU (3.3.9, -mtu-adapt): when the io carries the sized feedback (the bond ios), the loss also
+		// feeds its big-packet detector — the plain OnLoss stays for ios that only implement PathFeedback.
+		if ls, ok := s.fb.(PathLossSizer); ok {
+			ls.OnLossSized(sp.lane, sp.size)
+		} else {
+			s.fb.OnLoss(sp.lane)
+		}
 	}
 	if s.fec != nil && len(sp.frames) > 0 {
 		s.fec.onLoss()
+	}
+	if s.repair != nil && len(sp.frames) > 0 {
+		s.repair.onLoss()
 	}
 	if len(sp.frames) > 0 || len(sp.ctrl) > 0 { // a lost datagram-only packet repairs nothing: it only frees its bytes
 		s.stats.Retrans++
@@ -1577,6 +1868,15 @@ func (s *Session) recvLoop() {
 	}
 }
 
+func hasNewBoot(plain []byte, cur uint64) bool {
+	if len(plain) < 2 || plain[0] != frBoot {
+		return false
+	}
+	r := &reader{b: plain[1:]}
+	boot := r.uv()
+	return r.err == nil && boot != cur
+}
+
 func (s *Session) handle(raw []byte, lane int, src net.Addr) {
 	if len(raw) < hdrLen+tagLen+1 {
 		return
@@ -1597,8 +1897,11 @@ func (s *Session) handle(raw []byte, lane int, src net.Addr) {
 		return
 	}
 	dup := s.rxDup(pn) // fast path: rxRing and rxLargest are owned by recvLoop; checked with 0 locks
+	now := time.Now()
 	if dup {
-		return // not counted: unauthenticated junk with a known sid/pn must not pollute the loss stats
+		if s.cfg.Server || s.peerBoot == 0 || now.Sub(s.dupCheckAt) < 50*time.Millisecond {
+			return // not counted: unauthenticated junk with a known sid/pn must not pollute the loss stats
+		}
 	}
 	var first, fall cipher.AEAD
 	var freshRx cipher.AEAD
@@ -1623,13 +1926,21 @@ func (s *Session) handle(raw []byte, lane int, src net.Addr) {
 		freshRx = nil
 	}
 	if err != nil {
+		if dup {
+			s.dupCheckAt = now
+		}
 		return // not ours: stay silent
+	}
+	bootReset := dup && hasNewBoot(plain, s.peerBoot)
+	if dup && !bootReset {
+		s.dupCheckAt = now
+		return
 	}
 	if s.hk != nil && s.masked.Load() != peerMasked && (s.cfg.Server || !s.peerMaskOK.Load()) { // answer in the header form the peer spoke
 		s.masked.Store(peerMasked)
 	}
 	s.openBuf = plain[:0]
-	now := time.Now()
+	now = time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.now = now
@@ -1637,7 +1948,7 @@ func (s *Session) handle(raw []byte, lane int, src net.Addr) {
 		s.oldAead, s.aead, s.kexAead, s.kexAt, s.kexDone = fall, first, nil, now, true
 		s.pubRxKeys()
 	}
-	if s.rxDup(pn) { // re-check under the lock: only authenticated duplicates count (audit 2026-10-22)
+	if !bootReset && s.rxDup(pn) { // re-check under the lock: only authenticated duplicates count (audit 2026-10-22)
 		if s.rxLargest-pn >= s.replayWin {
 			s.stats.RxTooOld++
 		} else {
@@ -1645,6 +1956,7 @@ func (s *Session) handle(raw []byte, lane int, src net.Addr) {
 		}
 		return
 	}
+	s.curRxPN = pn
 	if !s.rxAny || pn > s.rxLargest {
 		s.rxLargest, s.rxAny, s.rxAt = pn, true, now
 	}
@@ -1657,10 +1969,14 @@ func (s *Session) handle(raw []byte, lane int, src net.Addr) {
 	if s.fec != nil {
 		s.fecKeep(pn, plain, now)
 	}
+	if s.repair != nil {
+		s.repairKeep(pn, plain)
+	}
 	s.lastRecv, s.lastAuth = now, now
 	s.stats.PktsIn++
 	s.stats.BytesIn += uint64(len(raw))
 	if s.cfg.Server {
+		s.noteSrcPort(src)
 		s.io.SetPeer(src)
 		if _, ok := s.laneSeen[lane]; !ok {
 			s.laneSeen[lane] = now
@@ -1672,7 +1988,7 @@ func (s *Session) handle(raw []byte, lane int, src net.Addr) {
 		// connection cannot be chosen to receive the tunnel's packets. No effect on forward carriers.
 		pa.PeerAuthenticated(src)
 	}
-	eliciting := s.parse(plain, now)
+	eliciting := s.parse(plain, now, src)
 	if eliciting {
 		if s.ackPend == 0 {
 			s.ackSince = now
@@ -1706,7 +2022,7 @@ func (s *Session) rxDup(pn uint64) bool {
 	return s.rxRing[pn%s.replayWin] == pn+1
 }
 
-func (s *Session) parse(b []byte, now time.Time) (eliciting bool) {
+func (s *Session) parse(b []byte, now time.Time, src net.Addr) (eliciting bool) {
 	r := &reader{b: b}
 	for len(r.b) > 0 && r.err == nil {
 		switch t := r.byte(); t {
@@ -1765,8 +2081,19 @@ func (s *Session) parse(b []byte, now time.Time) (eliciting bool) {
 				// until the client process restarted (audit 2026-11-03). The nonce-uniqueness caveat stays
 				// operator-side: keep NTP on (docs/TECHNICAL.md, security model).
 				s.rxAny, s.rxLargest = false, 0
-				for i := range s.rxRing {
-					s.rxRing[i] = 0
+				clear(s.rxRing)
+				s.rxRanges = s.rxRanges[:0]
+				s.rxLate = s.rxLate[:0]
+				s.rxSince = s.rxSince[:0]
+				s.repairReset() // the old run's repair symbols describe a dead pn space (3.4.3)
+				s.ackPend = 0
+				s.ackSince = time.Time{}
+				// Re-record the current packet so the new server run's first packet stays ACKed and guarded against replay.
+				s.rxLargest, s.rxAny, s.rxAt = s.curRxPN, true, now
+				s.rxRing[s.curRxPN%s.replayWin] = s.curRxPN + 1
+				s.rxRanges.add(s.curRxPN, s.curRxPN+1)
+				if s.lateAck && len(s.rxSince) < lateSinceMax {
+					s.rxSince = append(s.rxSince, s.curRxPN)
 				}
 			}
 			s.peerBoot = boot
@@ -1795,9 +2122,34 @@ func (s *Session) parse(b []byte, now time.Time) (eliciting bool) {
 			eliciting = true
 			s.onDgramFrag(flow, int(port), id, int(idx), int(cnt), data, now)
 		case frFec:
-			if s.onFec(r, now) {
+			if s.onFec(r, now, src) {
 				eliciting = true
 			}
+		case frRepair:
+			if s.onRepair(r, now, src) {
+				eliciting = true
+			}
+		case frRepairCap:
+			// 3.4.3 coded repair: the peer announces it understands frRepair. Parsing CONTINUES — only
+			// frames an old peer ignores (frPad) may follow; frEndpoint never shares its packet (build).
+			if v := r.byte(); r.err != nil || v != 1 {
+				return
+			}
+			if s.repair != nil {
+				s.repair.peerOK = true
+			}
+		case frRepairAsk:
+			// 3.4.3 repair v2: the peer's missing pns, up to 8, oldest first. Always the LAST frame of its
+			// packet (build), so parsing stops here. Not ack-eliciting: the answer is a repair symbol, which
+			// like frRepair is never acked or retransmitted.
+			pns := parseRepairAsk(r)
+			if r.err != nil {
+				return
+			}
+			if s.repair != nil {
+				s.repairOnAsk(pns)
+			}
+			return
 		case frKex:
 			pub := r.take(32)
 			if r.err != nil {
@@ -1805,6 +2157,20 @@ func (s *Session) parse(b []byte, now time.Time) (eliciting bool) {
 			}
 			eliciting = true
 			s.onKex(pub, now)
+		case frEndpoint: // Bifrost (3.3.9): leg_idx uvarint, port 2B BE — a ":down" leg's receive endpoint. Always
+			// the LAST frame of an uplink packet (an older peer stops at the unknown type byte), so parsing stops
+			// here like it does at frPad2. Security invariant: the frame carries NO IP — the announced port is
+			// bound to src, the packet's authenticated source address, and to nothing else; extra bytes after the
+			// port (a hostile sender's) are simply never read.
+			leg := r.uv()
+			pb := r.take(2)
+			if r.err != nil {
+				return
+			}
+			if es, ok := s.io.(PathEndpointSignaler); ok {
+				es.SetPathEndpoint(int(leg), int(binary.BigEndian.Uint16(pb)), src)
+			}
+			return
 		case frPad:
 			if b := r.take(r.uv()); len(b) > 0 && b[0] == padCapMask && s.hk != nil && !s.cfg.Server {
 				s.peerMaskOK.Store(true)
@@ -1909,6 +2275,9 @@ func (s *Session) ackOne(sp *sentPkt, largest uint64, delay time.Duration, now t
 		if s.fec != nil && len(sp.frames) > 0 {
 			s.fec.onAck()
 		}
+		if s.repair != nil && len(sp.frames) > 0 {
+			s.repair.onAck()
+		}
 		if s.chooser != nil {
 			*acked = append(*acked, sp)
 		}
@@ -1924,6 +2293,27 @@ func (s *Session) ackOne(sp *sentPkt, largest uint64, delay time.Duration, now t
 		}
 	}
 }
+
+// noteSrcPort: a udp-hop client (3.3.9) sends from a new source port every few packets, so its packets and acks take
+// paths of different delay; after spreadHops changes the server judges delay and loss like the client does
+// (Profile.Spread). A NAT rebinding changes the port once or twice and never gets there.
+func (s *Session) noteSrcPort(src net.Addr) {
+	ua, ok := src.(*net.UDPAddr)
+	if !ok || s.cc.spread {
+		return
+	}
+	if s.srcPort != 0 && ua.Port != s.srcPort {
+		if s.srcHops++; s.srcHops >= spreadHops {
+			s.cc.spread = true
+		}
+	}
+	s.srcPort = ua.Port
+}
+
+const spreadHops = 8
+
+// fastRtxGaps: how many consecutive ACKs must skip an unacked packet before -fast-rtx declares it lost early.
+const fastRtxGaps = 3
 
 // afterAck feeds the pacer and declares losses once an ack's packets are marked.
 func (s *Session) afterAck(largest uint64, delay time.Duration, newly int, rtt time.Duration, now time.Time) {
@@ -1942,13 +2332,22 @@ func (s *Session) afterAck(largest uint64, delay time.Duration, newly int, rtt t
 		if sp.done {
 			continue
 		}
+		sp.gaps++ // this ack names a larger pn while sp is unacked: sp is a gap in it
+		if s.cfg.FastRtx && !s.cc.reliable && sp.gaps >= fastRtxGaps {
+			// Fast retransmit (3.4.3, -fast-rtx): fastRtxGaps consecutive acks have skipped the oldest
+			// unacked packets, so the hole is real, not reorder — declare it lost now instead of waiting out
+			// lossTime. Sender-local policy over ack info that already exists, no wire change. Never on a
+			// reliable/direct carrier: spurious retransmits were costly there (cc.go relLossMul history).
+			s.lose(sp)
+			continue
+		}
 		if s.chooser != nil {
 			if s.pathLost(sp, delay, lt, now) {
 				s.lose(sp)
 			}
 			continue
 		}
-		if (largest-sp.pn >= 4 && !s.cc.reliable) || now.Sub(sp.at) > lt+delay {
+		if (largest-sp.pn >= 4 && !s.cc.reliable && !s.cc.spread) || now.Sub(sp.at) > lt+delay {
 			s.lose(sp)
 		} else if s.cc.reliable {
 			break // reliable loss is by age only, and s.sent is in send order: everything after is younger
