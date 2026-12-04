@@ -100,7 +100,7 @@ jobs:
           if not engine_pattern.search(engine_text):
               raise SystemExit("Could not locate scepterSigPub in the upstream engine")
           engine_text = engine_pattern.sub(
-              lambda m: "const scepterSigPub = `" + install_key + "\\n`",
+              lambda m: "const scepterSigPub = `" + install_key + "\n`",
               engine_text,
               count=1,
           )
